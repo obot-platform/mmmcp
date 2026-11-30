@@ -1,9 +1,11 @@
 package catalog_test
 
 import (
+	"bytes"
 	"context"
 	"encoding/json"
 	"fmt"
+	"log/slog"
 	"reflect"
 	"strings"
 	"testing"
@@ -234,10 +236,14 @@ func TestSearchRevisionChangesWhenToolDefinitionChanges(t *testing.T) {
 	if old.Reference != current.Reference || old.Revision == current.Revision {
 		t.Fatalf("tool definition change did not update revision: old=%+v current=%+v", old, current)
 	}
-	args, err := json.Marshal(toolsearch.CallArguments{Name: old.Reference.Name, Revision: old.Revision})
+	args, err := json.Marshal(toolsearch.CallArguments{Name: old.Reference.Name, Revision: old.Revision, Arguments: json.RawMessage(`{"query":"private tool argument"}`)})
 	if err != nil {
 		t.Fatal(err)
 	}
+	var logs bytes.Buffer
+	previousLogger := slog.Default()
+	slog.SetDefault(slog.New(slog.NewJSONHandler(&logs, nil)))
+	t.Cleanup(func() { slog.SetDefault(previousLogger) })
 	call, ok, err := second.ResolveToolCall(t.Context(), toolsearch.CallToolName, args)
 	if err != nil || !ok || call.Result == nil || !call.Result.IsError {
 		t.Fatalf("old tool definition was accepted: %+v, %v, %v", call, ok, err)
@@ -245,6 +251,30 @@ func TestSearchRevisionChangesWhenToolDefinitionChanges(t *testing.T) {
 	content := call.Result.Content[0].(*mcp.TextContent)
 	if !strings.Contains(content.Text, "STALE_TOOL_REFERENCE") {
 		t.Fatalf("old tool definition returned wrong result: %q", content.Text)
+	}
+	var entry struct {
+		Level            string `json:"level"`
+		Tool             string `json:"tool"`
+		InputRevision    string `json:"input_revision"`
+		ExpectedRevision string `json:"expected_revision"`
+	}
+	if err := json.Unmarshal(logs.Bytes(), &entry); err != nil {
+		t.Fatalf("decode stale reference log: %v", err)
+	}
+	if entry.Level != "WARN" || entry.Tool != old.Reference.Name || entry.InputRevision != old.Revision || entry.ExpectedRevision != current.Revision {
+		t.Fatalf("stale reference log missing revision context: %s", logs.Bytes())
+	}
+	if strings.Contains(logs.String(), "private tool argument") {
+		t.Fatal("stale reference log contains tool arguments")
+	}
+	logs.Reset()
+	args, err = json.Marshal(toolsearch.CallArguments{Name: current.Reference.Name, Revision: current.Revision})
+	if err != nil {
+		t.Fatal(err)
+	}
+	call, ok, err = second.ResolveToolCall(t.Context(), toolsearch.CallToolName, args)
+	if err != nil || !ok || call.Route == nil || logs.Len() != 0 {
+		t.Fatalf("current reference should resolve without logging: %+v, %v, %s", call, err, logs.Bytes())
 	}
 }
 
