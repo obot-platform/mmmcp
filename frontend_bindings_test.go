@@ -126,9 +126,9 @@ func TestFrontendBindingsHTTP(t *testing.T) {
 func TestFrontendBindingsIgnoreMissingIdentity(t *testing.T) {
 	var bindings frontendBindings
 	server := mcp.NewServer(&mcp.Implementation{Name: "test", Version: "1"}, nil)
-	bindings.bindServer(nil, server)
-	bindings.bindServer(&mcp.ServerSession{}, nil)
-	bindings.bindServer(&mcp.ServerSession{}, server)
+	bindings.bindServer(nil, server, "")
+	bindings.bindServer(&mcp.ServerSession{}, nil, "")
+	bindings.bindServer(&mcp.ServerSession{}, server, "")
 	bindings.bind(nil, "config", "component")
 	bindings.unbind(nil, "config", "component")
 
@@ -158,7 +158,7 @@ func TestFrontendBindingsSessionLifetime(t *testing.T) {
 
 			var binds sync.WaitGroup
 			for range 10 {
-				binds.Go(func() { bindings.bindServer(first, server) })
+				binds.Go(func() { bindings.bindServer(first, server, "") })
 			}
 			binds.Wait()
 			if got := frontendBindingCounts(&bindings); got != [3]int{1, 0, 1} {
@@ -166,7 +166,7 @@ func TestFrontendBindingsSessionLifetime(t *testing.T) {
 			}
 
 			for range 3 {
-				bindings.bindServer(first, server)
+				bindings.bindServer(first, server, "")
 				bindings.bind(first, "config", "one")
 				bindings.bind(first, "config", "two")
 				assertFrontendMatching(t, &bindings, "config", "one", server)
@@ -183,9 +183,9 @@ func TestFrontendBindingsSessionLifetime(t *testing.T) {
 				}
 			}
 
-			bindings.bindServer(first, server)
+			bindings.bindServer(first, server, "")
 			bindings.bind(first, "config", "one")
-			bindings.bindServer(second, server)
+			bindings.bindServer(second, server, "")
 			bindings.bind(second, "config", "two")
 			if got := frontendBindingCounts(&bindings); got != [3]int{2, 2, 2} {
 				t.Fatalf("same-ID sessions = %v", got)
@@ -258,4 +258,20 @@ func connectFrontendBindingSession(t *testing.T, server *mcp.Server, readErr err
 	t.Cleanup(closeClient)
 
 	return session, closeClient
+}
+
+// A session can close while a request that binds it is in flight. Its configuration must still be
+// removed, so NotifyToolsChanged does not keep a closed session.
+func TestFrontendBindingsRemoveConfigOfSessionClosedBeforeBinding(t *testing.T) {
+	var bindings frontendBindings
+	server := mcp.NewServer(&mcp.Implementation{Name: "test", Version: "1"}, nil)
+	session, closeSession := connectFrontendBindingSession(t, server, nil)
+	closeSession()
+	_ = session.Wait()
+
+	bindings.bindServer(session, server, "config")
+	waitFrontendBindingCounts(t, &bindings, [3]int{})
+	if got := bindings.serversForConfig("config"); len(got) != 0 {
+		t.Fatalf("closed session's configuration remained: %d servers", len(got))
+	}
 }
