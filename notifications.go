@@ -34,7 +34,14 @@ type frontendBindings struct {
 	sessions map[*mcp.ServerSession]map[frontendBinding]struct{}
 	servers  map[*mcp.ServerSession]*mcp.Server
 	watched  map[*mcp.ServerSession]struct{}
-	wg       sync.WaitGroup
+	// configs holds the configuration ID and frontend server of each stateful session, for NotifyToolsChanged.
+	configs map[*mcp.ServerSession]configSession
+	wg      sync.WaitGroup
+}
+
+type configSession struct {
+	id     string
+	server *mcp.Server
 }
 
 // observe retains snapshots only while a configuration has active listeners.
@@ -90,7 +97,9 @@ func (s *configToolSubscriptions) observe(id, method string, server *mcp.Server,
 	return cleanup
 }
 
-func (b *frontendBindings) bindServer(session *mcp.ServerSession, server *mcp.Server) {
+// bindServer records a stateful session's frontend server and configuration ID, if any, and
+// removes them when the session ends.
+func (b *frontendBindings) bindServer(session *mcp.ServerSession, server *mcp.Server, configID string) {
 	if session == nil || server == nil {
 		return
 	}
@@ -105,6 +114,14 @@ func (b *frontendBindings) bindServer(session *mcp.ServerSession, server *mcp.Se
 		b.servers = make(map[*mcp.ServerSession]*mcp.Server)
 	}
 	b.servers[session] = server
+	// Record the configuration under the lock that registers the watcher, so the session's cleanup
+	// always runs after this insert.
+	if configID != "" {
+		if b.configs == nil {
+			b.configs = make(map[*mcp.ServerSession]configSession)
+		}
+		b.configs[session] = configSession{id: configID, server: server}
+	}
 
 	// Watch the session lifetime even when its last component runtime unbinds.
 	_, watched := b.watched[session]
@@ -128,6 +145,7 @@ func (b *frontendBindings) bindServer(session *mcp.ServerSession, server *mcp.Se
 			delete(b.servers, session)
 			delete(b.sessions, session)
 			delete(b.watched, session)
+			delete(b.configs, session)
 			b.mu.Unlock()
 		}()
 	}
@@ -149,6 +167,41 @@ func (b *frontendBindings) close() error {
 	b.wg.Wait()
 
 	return result
+}
+
+func (b *frontendBindings) serversForConfig(id string) []*mcp.Server {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	var result []*mcp.Server
+	for _, config := range b.configs {
+		if config.id == id {
+			result = append(result, config.server)
+		}
+	}
+	return result
+}
+
+func (s *configToolSubscriptions) servers(id string) []*mcp.Server {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	entry := s.configs[id]
+	if entry == nil {
+		return nil
+	}
+	result := make([]*mcp.Server, 0, len(entry.servers))
+	for server := range entry.servers {
+		result = append(result, server)
+	}
+	return result
+}
+
+// NotifyToolsChanged sends notifications/tools/list_changed to every open session of the
+// configuration ID set with ContextWithConfigID, so clients list tools again. It does nothing
+// when the configuration has no open sessions.
+func (c *Composite) NotifyToolsChanged(id string) {
+	for _, server := range append(c.bindings.serversForConfig(id), c.toolSubscriptions.servers(id)...) {
+		notifyFeatureChanged(server, component.FeatureTools)
+	}
 }
 
 func (b *frontendBindings) bind(session *mcp.ServerSession, fingerprint, componentName string) {
@@ -194,7 +247,8 @@ func (c *Composite) bindFrontendServer(server *mcp.Server) mcp.Middleware {
 	return func(next mcp.MethodHandler) mcp.MethodHandler {
 		return func(ctx context.Context, method string, req mcp.Request) (mcp.Result, error) {
 			if frontend, ok := req.GetSession().(*mcp.ServerSession); ok {
-				c.bindings.bindServer(frontend, server)
+				configID, _ := ConfigIDFromContext(ctx)
+				c.bindings.bindServer(frontend, server, configID)
 			}
 
 			// Legacy HTTP sessions detach request cancellation in the SDK.
