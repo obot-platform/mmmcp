@@ -53,7 +53,7 @@ func (c *Catalog) ResolveToolCall(ctx context.Context, name string, arguments js
 			return failedToolCall(toolUnavailableCode, "tool is unavailable"), true, nil
 		}
 		if revision != args.Revision {
-			slog.WarnContext(ctx, "Stale tool reference", "tool", args.Name, "component", route.Component.Name,
+			slog.WarnContext(ctx, "stale tool reference", "tool", args.Name, "component", route.Component.Name,
 				"input_revision", args.Revision, "expected_revision", revision)
 			return failedToolCall(staleReferenceCode, "tool changed; search again"), true, nil
 		}
