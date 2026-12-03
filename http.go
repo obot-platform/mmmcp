@@ -60,6 +60,9 @@ func (c *Composite) newHTTPHandler(opts Options) http.Handler {
 			return
 		}
 
+		if r.Method == http.MethodGet {
+			c.notifyCursorStream(r.Header.Get("Mcp-Session-Id"))
+		}
 		c.serveStreamingAuthorizationResponse(w, r, bridged)
 	})
 
