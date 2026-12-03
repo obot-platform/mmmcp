@@ -12,6 +12,11 @@ import (
 	"github.com/obot-platform/mmmcp/config"
 )
 
+const (
+	// cursorClientName is the client name Cursor sends in initialize.
+	cursorClientName = "cursor-vscode"
+)
+
 type configToolSubscriptions struct {
 	mu      sync.Mutex
 	configs map[string]*configToolSubscription
@@ -202,6 +207,35 @@ func (c *Composite) NotifyToolsChanged(id string) {
 	for _, server := range append(c.bindings.serversForConfig(id), c.toolSubscriptions.servers(id)...) {
 		notifyFeatureChanged(server, component.FeatureTools)
 	}
+}
+
+// notifyCursorStream works around Cursor reusing the tool list it fetched in an earlier session:
+// when Cursor opens a session's SSE stream, tell it the tool list changed so it lists tools again.
+// The event store keeps the notification until the stream attaches.
+func (c *Composite) notifyCursorStream(sessionID string) {
+	if server := c.bindings.serverForClient(sessionID, cursorClientName); server != nil {
+		notifyFeatureChanged(server, component.FeatureTools)
+	}
+}
+
+// serverForClient returns the frontend server of the session with this ID when the client that
+// initialized it has this name.
+func (b *frontendBindings) serverForClient(sessionID, clientName string) *mcp.Server {
+	if sessionID == "" {
+		return nil
+	}
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	for session, server := range b.servers {
+		if session.ID() != sessionID {
+			continue
+		}
+		if params := session.InitializeParams(); params != nil && params.ClientInfo != nil && params.ClientInfo.Name == clientName {
+			return server
+		}
+		return nil
+	}
+	return nil
 }
 
 func (b *frontendBindings) bind(session *mcp.ServerSession, fingerprint, componentName string) {
