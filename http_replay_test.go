@@ -20,6 +20,7 @@ import (
 	"github.com/modelcontextprotocol/go-sdk/mcp"
 	"github.com/obot-platform/mmmcp"
 	"github.com/obot-platform/mmmcp/config"
+	"github.com/obot-platform/mmmcp/storage"
 	"github.com/obot-platform/mmmcp/testserver"
 )
 
@@ -156,6 +157,63 @@ func TestStatefulReplayStoreRemainsBoundToOpeningDSN(t *testing.T) {
 	if _, err := os.Stat(secondDSN); !errors.Is(err, os.ErrNotExist) {
 		t.Fatalf("later request unexpectedly opened second store: %v", err)
 	}
+}
+
+// A GET without Last-Event-ID opens the standalone stream rather than resuming it. Once the
+// store's size bound has pruned the oldest event of that stream, the GET must still succeed:
+// failing it with 400 leaves the client reusing a session that can never open its stream again.
+func TestFreshStandaloneStreamOpensAfterItsOldestEventWasPruned(t *testing.T) {
+	large := strings.Repeat("x", 8<<10)
+	fixture := testserver.New(t, testserver.Options{Tools: []testserver.Tool{{
+		Definition: &mcp.Tool{Name: "large", InputSchema: map[string]any{"type": "object"}},
+		Handler: func(context.Context, *mcp.CallToolRequest) (*mcp.CallToolResult, error) {
+			return &mcp.CallToolResult{Content: []mcp.Content{&mcp.TextContent{Text: large}}}, nil
+		},
+	}}})
+	composite, err := mmmcp.New(t.Context(), &config.Config{
+		Servers: []config.Server{{Name: "fixture", URL: fixture.URL}},
+	}, mmmcp.Options{
+		DSN:     t.TempDir() + "/replay.db",
+		Storage: storage.Options{MaxEventBytes: 4 << 10},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer composite.Close()
+	frontend := httptest.NewServer(composite.HTTPHandler())
+	defer frontend.Close()
+
+	// Cursor is told the tool list changed each time it opens the standalone stream, so its
+	// stream holds an event before any other traffic.
+	cursor, err := mcp.NewClient(&mcp.Implementation{Name: "cursor-vscode", Version: "1"}, nil).Connect(t.Context(),
+		&mcp.StreamableClientTransport{Endpoint: frontend.URL, HTTPClient: frontend.Client(), DisableStandaloneSSE: true},
+		&mcp.ClientSessionOptions{ProtocolVersion: "2025-11-25"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer cursor.Close()
+	expectToolsChanged := func() {
+		t.Helper()
+		response, cancel := openSSE(t, frontend.Client(), frontend.URL, cursor.ID(), "")
+		defer response.Body.Close()
+		defer cancel()
+		if _, data := readSSEMessage(t, response.Body); !strings.Contains(string(data), "notifications/tools/list_changed") {
+			t.Fatalf("standalone stream message = %s, want tools/list_changed", data)
+		}
+	}
+	expectToolsChanged()
+
+	// Another session's tool results exceed the bound, which prunes the oldest events first.
+	other := connectLegacy(t, frontend, frontend.Client())
+	defer other.Close()
+	for range 3 {
+		if _, err := other.CallTool(t.Context(), &mcp.CallToolParams{Name: "large"}); err != nil {
+			t.Fatal(err)
+		}
+	}
+
+	// The client reopens the stream without Last-Event-ID, as Cursor does after a token refresh.
+	expectToolsChanged()
 }
 
 func openSSE(t *testing.T, client *http.Client, endpoint, sessionID, lastEventID string) (*http.Response, context.CancelFunc) {

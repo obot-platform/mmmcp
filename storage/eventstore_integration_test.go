@@ -45,10 +45,18 @@ func TestEventStoreIntegrationContract(t *testing.T) {
 					t.Fatal(err)
 				}
 			}
-			if _, err := collectEvents(store.After(ctx, sessionID, "stream", -1)); !errors.Is(err, mcp.ErrEventsPurged) {
+			if _, err := collectEvents(store.After(ctx, sessionID, "stream", 0)); !errors.Is(err, mcp.ErrEventsPurged) {
 				t.Fatalf("purged replay error = %v, want ErrEventsPurged", err)
 			}
-			values, err := collectEvents(store.After(ctx, sessionID, "stream", 2))
+			// Without Last-Event-ID the stream is opened, not resumed, so it gets what is retained.
+			values, err := collectEvents(store.After(ctx, sessionID, "stream", -1))
+			if err != nil {
+				t.Fatal(err)
+			}
+			if len(values) != 1 || string(values[0]) != "bbbb" {
+				t.Fatalf("fresh replay values = %q, want [bbbb]", values)
+			}
+			values, err = collectEvents(store.After(ctx, sessionID, "stream", 2))
 			if err != nil {
 				t.Fatal(err)
 			}
