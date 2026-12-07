@@ -5,6 +5,7 @@ import (
 	"database/sql"
 	"errors"
 	"iter"
+	"math"
 	"slices"
 	"strings"
 	"time"
@@ -152,6 +153,97 @@ func (s *SQLStore) readAfter(ctx context.Context, sessionID, streamID string, in
 	}
 	if err != nil {
 		return nil, storageError(s.dialect, "replay events", err)
+	}
+	return values, nil
+}
+
+// Restart rewrites a stream so its retained events follow index after, recreating the stream if
+// it expired, and returns them. EventAdapter uses it when a replay of the standalone stream finds
+// events missing: go-sdk numbers the replayed events after+1, after+2, ... whatever the store
+// holds, so the store must hold them at those indexes for later appends and Last-Event-ID values
+// to line up. Each event keeps its created_at, so pruning still deletes it in its original order.
+func (s *SQLStore) Restart(ctx context.Context, sessionID, streamID string, after int) ([][]byte, error) {
+	if s == nil || s.db == nil {
+		return nil, errors.New("storage: store is closed")
+	}
+	// after comes from a client's Last-Event-ID, which go-sdk accepts up to math.MaxInt. Near that,
+	// after+1+len(events) overflows and would write corrupt indexes. No real stream gets that long,
+	// so such a resume stays purged, as it was before Restart existed.
+	if after < -1 || after > math.MaxInt32 {
+		return nil, mcp.ErrEventsPurged
+	}
+	type event struct {
+		payload   []byte
+		isNull    int
+		size      int64
+		createdAt int64
+	}
+	now := s.options.Now()
+	var events []event
+	err := s.runTransaction(ctx, nil, func(tx *sql.Tx) error {
+		events = nil
+		rows, err := tx.QueryContext(ctx, s.bind(`
+			SELECT payload, payload_is_null, payload_size, created_at
+			FROM mmmcp_event_log
+			WHERE session_id = ? AND stream_id = ?
+			ORDER BY event_index`), sessionID, streamID)
+		if err != nil {
+			return err
+		}
+		for rows.Next() {
+			var e event
+			if err := rows.Scan(&e.payload, &e.isNull, &e.size, &e.createdAt); err != nil {
+				rows.Close()
+				return err
+			}
+			e.payload = slices.Clone(e.payload)
+			events = append(events, e)
+		}
+		if err := errors.Join(rows.Err(), rows.Close()); err != nil {
+			return err
+		}
+
+		if _, err := tx.ExecContext(ctx, s.bind(`DELETE FROM mmmcp_event_log WHERE session_id = ? AND stream_id = ?`), sessionID, streamID); err != nil {
+			return err
+		}
+		// Recreates an expired stream; the UPDATE below sets the indexes either way.
+		if _, err := tx.ExecContext(ctx, s.bind(s.openStreamSQL()),
+			sessionID, streamID, now.Add(s.options.EventTTL).UnixNano(), now.UnixNano()); err != nil {
+			return err
+		}
+		first := int64(after) + 1
+		for i, e := range events {
+			payload := e.payload
+			if payload == nil {
+				payload = []byte{}
+			}
+			if _, err := tx.ExecContext(ctx, s.bind(`
+				INSERT INTO mmmcp_event_log (
+					session_id, stream_id, event_index, payload, payload_is_null, payload_size, created_at
+				) VALUES (?, ?, ?, ?, ?, ?, ?)`),
+				sessionID, streamID, first+int64(i), payload, e.isNull, e.size, e.createdAt); err != nil {
+				return err
+			}
+		}
+		_, err = tx.ExecContext(ctx, s.bind(`
+			UPDATE mmmcp_event_streams
+			SET first_retained_index = ?, next_index = ?
+			WHERE session_id = ? AND stream_id = ?`),
+			first, first+int64(len(events)), sessionID, streamID)
+		return err
+	})
+	if err != nil {
+		return nil, storageError(s.dialect, "restart event stream", err)
+	}
+	values := make([][]byte, len(events))
+	for i, e := range events {
+		if e.isNull != 0 {
+			continue
+		}
+		values[i] = e.payload
+		if values[i] == nil {
+			values[i] = []byte{}
+		}
 	}
 	return values, nil
 }

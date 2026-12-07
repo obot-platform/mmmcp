@@ -275,3 +275,41 @@ func streamCount(t *testing.T, store *SQLStore, sessionID string) int {
 	}
 	return count
 }
+
+func TestSQLiteRestartKeepsCreatedAtForPruning(t *testing.T) {
+	clock := time.Unix(1000, 0)
+	store := openTestStore(t, Options{MaxEventBytes: 45, Now: func() time.Time { return clock }})
+	ctx := t.Context()
+	for _, session := range []string{"quiet", "busy"} {
+		if err := store.Open(ctx, session, ""); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if err := store.Append(ctx, "quiet", "", []byte("old-------")); err != nil {
+		t.Fatal(err)
+	}
+	clock = clock.Add(time.Second)
+	if err := store.Append(ctx, "busy", "", []byte("newer-----")); err != nil {
+		t.Fatal(err)
+	}
+	clock = clock.Add(time.Second)
+	if _, err := store.Restart(ctx, "quiet", "", 4); err != nil {
+		t.Fatal(err)
+	}
+	clock = clock.Add(time.Second)
+
+	// Going over the bound must prune the oldest event, which is still quiet's, not busy's.
+	if err := store.Append(ctx, "busy", "", []byte(strings.Repeat("x", 30))); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := collectEvents(store.After(ctx, "quiet", "", 4)); !errors.Is(err, mcp.ErrEventsPurged) {
+		t.Fatalf("quiet replay error = %v, want ErrEventsPurged", err)
+	}
+	got, err := collectEvents(store.After(ctx, "busy", "", -1))
+	if err != nil {
+		t.Fatalf("busy replay: %v", err)
+	}
+	if len(got) != 2 || string(got[0]) != "newer-----" {
+		t.Fatalf("busy replay = %q, want newer event kept", got)
+	}
+}

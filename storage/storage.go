@@ -22,6 +22,7 @@ type Dialect string
 // Store is an opened persistent store.
 type Store interface {
 	mcp.EventStore
+	Restart(ctx context.Context, sessionID, streamID string, after int) ([][]byte, error)
 	Prune(context.Context) error
 	Close() error
 }

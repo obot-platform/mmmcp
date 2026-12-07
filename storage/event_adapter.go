@@ -5,6 +5,8 @@ import (
 	"errors"
 	"iter"
 	"sync"
+
+	"github.com/modelcontextprotocol/go-sdk/mcp"
 )
 
 // DSNSelector selects the complete effective configuration's DSN for the
@@ -80,7 +82,37 @@ func (a *EventAdapter) After(ctx context.Context, sessionID, streamID string, in
 			yield(nil, errors.New("storage: event session is not open"))
 		}
 	}
-	return store.After(ctx, sessionID, streamID, index)
+	if index >= 0 && streamID != "" {
+		return store.After(ctx, sessionID, streamID, index)
+	}
+	// A replay of the standalone stream ("") that finds events missing, because the store's size
+	// bound pruned them or the stream expired while the session idled, must not fail: go-sdk
+	// answers 400 "failed to replay events", and clients such as Cursor then retry the same session
+	// forever. A GET without Last-Event-ID (index -1) asks for no specific history. A GET with one
+	// that cannot be honored is served as a fresh stream from that point, which the MCP spec allows
+	// since replay is optional. Request streams keep the error: their lost response cannot be
+	// replaced.
+	return func(yield func([]byte, error) bool) {
+		for data, err := range store.After(ctx, sessionID, streamID, index) {
+			if errors.Is(err, mcp.ErrEventsPurged) {
+				// After yields nothing before ErrEventsPurged, so nothing is replayed twice.
+				values, err := store.Restart(ctx, sessionID, streamID, index)
+				if err != nil {
+					yield(nil, err)
+					return
+				}
+				for _, value := range values {
+					if !yield(value, nil) {
+						return
+					}
+				}
+				return
+			}
+			if !yield(data, err) {
+				return
+			}
+		}
+	}
 }
 
 // SessionClosed removes persisted events and releases the session binding.

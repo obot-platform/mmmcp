@@ -57,6 +57,12 @@ func (s *SQLStore) pruneTx(ctx context.Context, tx *sql.Tx, now int64) error {
 			selectOldest += " FOR UPDATE"
 		}
 		if err := tx.QueryRowContext(ctx, selectOldest).Scan(&sessionID, &streamID, &index, &payloadSize); err != nil {
+			if errors.Is(err, sql.ErrNoRows) {
+				// totalBytes was read before concurrent prunes, restarts or session cleanups deleted
+				// rows, so the log can run out of rows while it still looks over the bound. Those
+				// deletions already shrank the store; the next append prunes again if needed.
+				return nil
+			}
 			return err
 		}
 		if _, err := tx.ExecContext(ctx, s.bind(`
