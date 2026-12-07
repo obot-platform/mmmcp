@@ -83,6 +83,10 @@ func (s *SQLStore) Append(ctx context.Context, sessionID, streamID string, data 
 
 // After returns a stable snapshot strictly after index. It checks the purge
 // watermark before reading any rows so callers never receive partial replay.
+//
+// An index of -1 means the client sent no Last-Event-ID: it is opening the
+// stream, not resuming it, so pruned events were never promised to it. After
+// then returns the events still retained rather than ErrEventsPurged.
 func (s *SQLStore) After(ctx context.Context, sessionID, streamID string, index int) iter.Seq2[[]byte, error] {
 	return func(yield func([]byte, error) bool) {
 		values, err := s.readAfter(ctx, sessionID, streamID, index)
@@ -117,7 +121,11 @@ func (s *SQLStore) readAfter(ctx context.Context, sessionID, streamID string, in
 		}
 		start := int64(index) + 1
 		if firstRetained > start {
-			return mcp.ErrEventsPurged
+			if index >= 0 {
+				return mcp.ErrEventsPurged
+			}
+			index = int(firstRetained) - 1
+			start = firstRetained
 		}
 		if start >= next {
 			return nil

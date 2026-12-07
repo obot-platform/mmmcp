@@ -95,15 +95,16 @@ func TestSQLiteEventStorePurgedReplayFailsBeforeYieldingData(t *testing.T) {
 	if err := store.Open(ctx, "session", "stream"); err != nil {
 		t.Fatal(err)
 	}
-	for _, value := range [][]byte{[]byte("aaaa"), []byte("bbbb")} {
+	for _, value := range [][]byte{[]byte("aaaa"), []byte("bbbb"), []byte("cccc")} {
 		if err := store.Append(ctx, "session", "stream", value); err != nil {
 			t.Fatal(err)
 		}
 	}
 
+	// Resuming after index 0 needs index 1, which was pruned.
 	var yielded [][]byte
 	var replayErr error
-	for value, err := range store.After(ctx, "session", "stream", -1) {
+	for value, err := range store.After(ctx, "session", "stream", 0) {
 		if err != nil {
 			replayErr = err
 			break
@@ -116,12 +117,39 @@ func TestSQLiteEventStorePurgedReplayFailsBeforeYieldingData(t *testing.T) {
 	if len(yielded) != 0 {
 		t.Fatalf("purged replay yielded partial data: %q", yielded)
 	}
-	values, err := collectEvents(store.After(ctx, "session", "stream", 0))
+	values, err := collectEvents(store.After(ctx, "session", "stream", 1))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(values) != 1 || string(values[0]) != "cccc" {
+		t.Fatalf("retained events = %q", values)
+	}
+}
+
+// A stream opened without Last-Event-ID (index -1) is not a resumption, so it gets the retained
+// events instead of ErrEventsPurged.
+func TestSQLiteEventStoreFreshReplayAfterPruneReturnsRetainedEvents(t *testing.T) {
+	store := openTestStore(t, Options{MaxEventBytes: 4})
+	ctx := t.Context()
+	if err := store.Open(ctx, "session", "stream"); err != nil {
+		t.Fatal(err)
+	}
+	for _, value := range [][]byte{[]byte("aaaa"), []byte("bbbb")} {
+		if err := store.Append(ctx, "session", "stream", value); err != nil {
+			t.Fatal(err)
+		}
+	}
+	values, err := collectEvents(store.After(ctx, "session", "stream", -1))
 	if err != nil {
 		t.Fatal(err)
 	}
 	if len(values) != 1 || string(values[0]) != "bbbb" {
-		t.Fatalf("retained events = %q", values)
+		t.Fatalf("fresh replay = %q, want [bbbb]", values)
+	}
+
+	// A stream with no row at all is still reported as purged.
+	if _, err := collectEvents(store.After(ctx, "session", "missing", -1)); !errors.Is(err, mcp.ErrEventsPurged) {
+		t.Fatalf("missing stream replay error = %v, want ErrEventsPurged", err)
 	}
 }
 
