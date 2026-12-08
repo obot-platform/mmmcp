@@ -412,8 +412,7 @@ func TestCancelledCallLeavesTheSharedConnectionUsable(t *testing.T) {
 	callEcho(t.Context(), t, session)
 	f.component.reset()
 
-	// The cancelled call has a frontend session of its own: a stateless frontend refuses the client's
-	// notifications/cancelled, which fails that client session. Both share alice's component connection.
+	// The cancelled call has a frontend session of its own. Both share alice's component connection.
 	cancelled := f.connect(t, "alice", "client-a")
 	ctx, cancel := context.WithCancel(t.Context())
 	waited := make(chan error, 1)
