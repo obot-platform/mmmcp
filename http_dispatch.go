@@ -8,7 +8,8 @@ import (
 )
 
 const (
-	currentProtocolVersion = "2026-07-28"
+	currentProtocolVersion      = "2026-07-28"
+	cancelledNotificationMethod = "notifications/cancelled"
 )
 
 type httpDispatcher struct {
@@ -18,6 +19,13 @@ type httpDispatcher struct {
 
 func (d *httpDispatcher) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	if requestIsStateless(r) {
+		if isCancelledNotification(r) {
+			// Over stateless HTTP, closing a request's response stream cancels it, and this notification names a
+			// request this server can't find: it arrived on its own POST, maybe at another replica. Accept and
+			// ignore it, as the spec says to, rather than rejecting the notification that go-sdk's client sends.
+			w.WriteHeader(http.StatusAccepted)
+			return
+		}
 		d.stateless.ServeHTTP(w, r)
 		return
 	}
@@ -71,4 +79,23 @@ func requestIsStateless(r *http.Request) bool {
 		}
 	}
 	return false
+}
+
+// isCancelledNotification reports whether r's body is a single notifications/cancelled. A request whose Mcp-Method
+// header names another method is not read: its body is the stateless handler's to validate against the header.
+func isCancelledNotification(r *http.Request) bool {
+	if method := r.Header.Get("Mcp-Method"); method != "" && method != cancelledNotificationMethod {
+		return false
+	}
+	body, err := io.ReadAll(r.Body)
+	r.Body.Close()
+	r.Body = io.NopCloser(bytes.NewReader(body))
+	if err != nil {
+		return false
+	}
+	var message struct {
+		ID     json.RawMessage `json:"id"`
+		Method string          `json:"method"`
+	}
+	return json.Unmarshal(body, &message) == nil && message.ID == nil && message.Method == cancelledNotificationMethod
 }

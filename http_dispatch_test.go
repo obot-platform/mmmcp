@@ -24,6 +24,10 @@ func TestHTTPDispatcherMatrix(t *testing.T) {
 		{name: "legacy session post", method: http.MethodPost, headers: map[string]string{"Mcp-Session-Id": "session"}, body: `{}`, want: "stateful"},
 		{name: "get", method: http.MethodGet, want: "stateful"},
 		{name: "delete", method: http.MethodDelete, want: "stateful"},
+		{name: "stateless cancellation is accepted and ignored", method: http.MethodPost, headers: map[string]string{"Mcp-Protocol-Version": currentProtocolVersion, "Mcp-Method": cancelledNotificationMethod}, body: `{"jsonrpc":"2.0","method":"notifications/cancelled","params":{"requestId":3}}`, want: ""},
+		{name: "stateless cancellation without method header", method: http.MethodPost, headers: map[string]string{"Mcp-Protocol-Version": currentProtocolVersion}, body: `{"jsonrpc":"2.0","method":"notifications/cancelled","params":{"requestId":3}}`, want: ""},
+		{name: "call under a cancellation header is validated", method: http.MethodPost, headers: map[string]string{"Mcp-Protocol-Version": currentProtocolVersion, "Mcp-Method": cancelledNotificationMethod}, body: `{"jsonrpc":"2.0","id":1,"method":"tools/call","params":{}}`, want: "stateless"},
+		{name: "legacy session cancellation", method: http.MethodPost, headers: map[string]string{"Mcp-Session-Id": "session"}, body: `{"jsonrpc":"2.0","method":"notifications/cancelled","params":{"requestId":3}}`, want: "stateful"},
 	}
 	for _, test := range tests {
 		t.Run(test.name, func(t *testing.T) {
