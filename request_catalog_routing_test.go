@@ -52,7 +52,10 @@ func TestOverlappingPrefixesRouteExactTool(t *testing.T) {
 				var lockedRequests atomic.Int32
 				secondProxy := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 					if locked.Load() {
-						lockedRequests.Add(1)
+						// A cached catalog's watcher stream is not a rediscovery.
+						if r.Header.Get("Mcp-Method") != "subscriptions/listen" {
+							lockedRequests.Add(1)
+						}
 						w.Header().Set("WWW-Authenticate", `Bearer scope="unrelated"`)
 						w.WriteHeader(http.StatusUnauthorized)
 

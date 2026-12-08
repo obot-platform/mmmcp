@@ -49,6 +49,66 @@ type configSession struct {
 	server *mcp.Server
 }
 
+// catalogConfigs records which configuration IDs used each cached catalog, so a component change that invalidates a
+// catalog reaches the sessions of those configurations. The registry's OnRemoved hook keeps it as small as its cache.
+type catalogConfigs struct {
+	mu  sync.Mutex
+	ids map[string]map[string]struct{}
+}
+
+func (c *catalogConfigs) add(fingerprint, id string) {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	if c.ids == nil {
+		c.ids = make(map[string]map[string]struct{})
+	}
+	if c.ids[fingerprint] == nil {
+		c.ids[fingerprint] = make(map[string]struct{})
+	}
+	c.ids[fingerprint][id] = struct{}{}
+}
+
+func (c *catalogConfigs) remove(fingerprint string) {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	delete(c.ids, fingerprint)
+}
+
+// configs returns the configuration IDs that used any of fingerprints.
+func (c *catalogConfigs) configs(fingerprints []string) []string {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	var result []string
+	seen := make(map[string]struct{})
+	for _, fingerprint := range fingerprints {
+		for id := range c.ids[fingerprint] {
+			if _, ok := seen[id]; !ok {
+				seen[id] = struct{}{}
+				result = append(result, id)
+			}
+		}
+	}
+	return result
+}
+
+// notifyCatalogChanged returns a function that tells every open session of the configurations that used the
+// invalidated catalogs that family changed, so their clients list it again. It looks the configurations up now,
+// before the registry forgets the catalogs.
+func (c *Composite) notifyCatalogChanged(fingerprints []string, family component.FeatureFamily) func() {
+	ids := c.catalogConfigs.configs(fingerprints)
+	return func() {
+		notified := make(map[*mcp.Server]struct{})
+		for _, id := range ids {
+			for _, server := range append(c.bindings.serversForConfig(id), c.toolSubscriptions.servers(id)...) {
+				if _, ok := notified[server]; !ok {
+					notified[server] = struct{}{}
+					notifyFeatureChanged(server, family)
+				}
+			}
+		}
+	}
+}
+
 // observe retains snapshots only while a configuration has active listeners.
 func (s *configToolSubscriptions) observe(id, method string, server *mcp.Server, compiled *catalog.Catalog, fingerprint string, toolSearch bool) func() {
 	s.mu.Lock()
@@ -56,7 +116,8 @@ func (s *configToolSubscriptions) observe(id, method string, server *mcp.Server,
 	var notify, setup []*mcp.Server
 	if entry != nil {
 		setupDone := setupChanged(entry.catalog, compiled)
-		if (entry.fingerprint != fingerprint || setupDone) && (entry.toolSearch != toolSearch || !reflect.DeepEqual(entry.catalog.Tools(), compiled.Tools())) {
+		// A recompile under the same fingerprint, after an expiry or invalidation, is a different catalog.
+		if (entry.catalog != compiled || setupDone) && (entry.toolSearch != toolSearch || !reflect.DeepEqual(entry.catalog.Tools(), compiled.Tools())) {
 			for listener := range entry.servers {
 				notify = append(notify, listener)
 			}

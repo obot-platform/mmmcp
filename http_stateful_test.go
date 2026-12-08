@@ -43,8 +43,10 @@ func TestStatefulSessionsIsolateAndReuseDownstreamSessions(t *testing.T) {
 	if _, err := second.CallTool(t.Context(), &mcp.CallToolParams{Name: "echo"}); err != nil {
 		t.Fatal(err)
 	}
-	if got := fixture.Discoveries(); got != 3 {
-		t.Fatalf("downstream sessions = %d, want 3 (catalog plus two frontend runtimes)", got)
+	// The catalog's watcher opens its session in the background.
+	waitFor(t, func() bool { return fixture.Discoveries() == 4 })
+	if got := fixture.Discoveries(); got != 4 {
+		t.Fatalf("downstream sessions = %d, want 4 (catalog, its watcher, and two frontend runtimes)", got)
 	}
 
 	if err := first.Close(); err != nil {
@@ -54,7 +56,7 @@ func TestStatefulSessionsIsolateAndReuseDownstreamSessions(t *testing.T) {
 	if _, err := second.CallTool(t.Context(), &mcp.CallToolParams{Name: "echo"}); err != nil {
 		t.Fatalf("second session after first close: %v", err)
 	}
-	if got := fixture.Discoveries(); got != 3 {
+	if got := fixture.Discoveries(); got != 4 {
 		t.Fatalf("second frontend runtime was not reused: discoveries = %d", got)
 	}
 	if err := second.Close(); err != nil {

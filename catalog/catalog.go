@@ -10,6 +10,7 @@ import (
 	"sort"
 
 	"github.com/modelcontextprotocol/go-sdk/mcp"
+	"github.com/obot-platform/mmmcp/component"
 	"github.com/obot-platform/mmmcp/toolsearch"
 )
 
@@ -30,6 +31,10 @@ type Catalog struct {
 	promptRoutes      map[string]PromptRoute
 	resourceRoutes    map[string]ResourceRoute
 	templateRoutes    []ResourceTemplateRoute
+
+	// discovered is what discovery returned for each component of the compiled configuration, in its order. It is
+	// set only on a ready catalog, and never mutated.
+	discovered []*component.Features
 }
 
 // ServerInfo returns the single component's MCP implementation metadata.

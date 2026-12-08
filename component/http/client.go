@@ -27,9 +27,10 @@ var (
 
 // Factory creates isolated Streamable HTTP client sessions.
 type Factory struct {
-	HTTPClient *http.Client
-	OAuth      OAuthHandlerProvider
-	ClientInfo *mcp.Implementation
+	HTTPClient   *http.Client
+	OAuth        OAuthHandlerProvider
+	ClientInfo   *mcp.Implementation
+	WatchHeaders map[string]string
 }
 
 // FactoryOptions configures a Streamable HTTP component factory.
@@ -37,6 +38,8 @@ type FactoryOptions struct {
 	HTTPClient *http.Client
 	OAuth      OAuthHandlerProvider
 	ClientInfo *mcp.Implementation
+	// WatchHeaders are sent on every request of a watch stream.
+	WatchHeaders map[string]string
 }
 
 type runtime struct {
@@ -70,7 +73,7 @@ type callAttemptKey struct{}
 
 // NewFactory creates a Streamable HTTP component factory.
 func NewFactory(opts FactoryOptions) *Factory {
-	return &Factory{HTTPClient: opts.HTTPClient, OAuth: opts.OAuth, ClientInfo: opts.ClientInfo}
+	return &Factory{HTTPClient: opts.HTTPClient, OAuth: opts.OAuth, ClientInfo: opts.ClientInfo, WatchHeaders: opts.WatchHeaders}
 }
 
 // Discover connects to a component and exhausts the selected advertised feature lists.
@@ -105,6 +108,19 @@ func (f *Factory) Discover(ctx context.Context, server config.Server) (*componen
 	if capabilities == nil {
 		return features, nil
 	}
+	features.ListChanged = component.ListChangedFamilies{
+		Tools:     capabilities.Tools != nil && capabilities.Tools.ListChanged,
+		Prompts:   capabilities.Prompts != nil && capabilities.Prompts.ListChanged,
+		Resources: capabilities.Resources != nil && capabilities.Resources.ListChanged,
+	}
+	// The smallest ttlMs of every page read, or -1 before the first; a negative ttlMs counts as 0.
+	ttlMs := -1
+	recordTTL := func(ms int) {
+		if ms = max(ms, 0); ttlMs < 0 || ms < ttlMs {
+			ttlMs = ms
+		}
+	}
+	defer func() { features.TTL = time.Duration(max(ttlMs, 0)) * time.Millisecond }()
 
 	if capabilities.Tools != nil && (server.DiscoveryMethod == "" || server.DiscoveryMethod == "tools") && !server.DisableTools {
 		if err := paginate(server.Name, "tools/list", func(cursor string) (string, error) {
@@ -114,6 +130,7 @@ func (f *Factory) Discover(ctx context.Context, server config.Server) (*componen
 			}
 
 			features.Tools = append(features.Tools, result.Tools...)
+			recordTTL(result.TTLMs)
 
 			return result.NextCursor, nil
 		}); err != nil {
@@ -129,6 +146,7 @@ func (f *Factory) Discover(ctx context.Context, server config.Server) (*componen
 			}
 
 			features.Prompts = append(features.Prompts, result.Prompts...)
+			recordTTL(result.TTLMs)
 
 			return result.NextCursor, nil
 		}); err != nil {
@@ -144,6 +162,7 @@ func (f *Factory) Discover(ctx context.Context, server config.Server) (*componen
 			}
 
 			features.Resources = append(features.Resources, result.Resources...)
+			recordTTL(result.TTLMs)
 
 			return result.NextCursor, nil
 		}); err != nil {
@@ -157,6 +176,7 @@ func (f *Factory) Discover(ctx context.Context, server config.Server) (*componen
 			}
 
 			features.ResourceTemplates = append(features.ResourceTemplates, result.ResourceTemplates...)
+			recordTTL(result.TTLMs)
 
 			return result.NextCursor, nil
 		}); err != nil {
@@ -267,41 +287,54 @@ func (f *Factory) connectWithStandaloneSSE(ctx context.Context, server config.Se
 	if server.URL == "" {
 		return nil, fmt.Errorf("component is not configured for HTTP")
 	}
+	oauthHandler, err := f.oauthHandler(ctx, server)
+	if err != nil {
+		return nil, err
+	}
+	return f.connectWith(ctx, server, standaloneSSE, callbacks, oauthHandler, nil)
+}
 
-	var oauthHandler auth.OAuthHandler
+// oauthHandler returns the handler that authenticates connections to server as ctx's request does.
+func (f *Factory) oauthHandler(ctx context.Context, server config.Server) (auth.OAuthHandler, error) {
 	if f.OAuth != nil {
-		var err error
-		oauthHandler, err = f.OAuth.OAuthHandler(ctx, server)
+		oauthHandler, err := f.OAuth.OAuthHandler(ctx, server)
 		if err != nil {
 			return nil, fmt.Errorf("OAuth handler: %w", err)
 		}
-
 		if oauthHandler != nil {
-			oauthHandler = typedOAuthHandler{
+			return typedOAuthHandler{
 				OAuthHandler: oauthHandler,
 				server:       server,
-			}
+			}, nil
 		}
 	}
+	return authorizationErrorHandler{server: server}, nil
+}
 
-	if oauthHandler == nil {
-		oauthHandler = authorizationErrorHandler{server: server}
+// connectWith connects to server with oauthHandler. A watch connection, given observe, marks its requests with the
+// factory's watch headers, and observe sees every response it receives.
+func (f *Factory) connectWith(ctx context.Context, server config.Server, standaloneSSE bool, callbacks component.Callbacks, oauthHandler auth.OAuthHandler, observe func(*http.Request, *http.Response)) (*mcp.ClientSession, error) {
+	httpClient := clientWithHeaders(f.HTTPClient, server.Headers, server.PassthroughHeaders)
+	if observe != nil {
+		httpClient.Transport = watchTransport{base: httpClient.Transport, headers: f.WatchHeaders, observe: observe}
 	}
-
-	clientInfo := f.ClientInfo
-	if forwarded := component.ClientInfoFromContext(ctx); forwarded != nil {
-		clientInfo = forwarded
-	}
-
-	client := component.NewClient(clientInfo, callbacks)
+	client := component.NewClient(f.clientInfo(ctx), callbacks)
 	transport := &mcp.StreamableClientTransport{
 		Endpoint:             server.URL,
-		HTTPClient:           clientWithHeaders(f.HTTPClient, server.Headers, server.PassthroughHeaders),
+		HTTPClient:           httpClient,
 		DisableStandaloneSSE: !standaloneSSE,
 		OAuthHandler:         oauthHandler,
 	}
 
 	return client.Connect(ctx, transport, nil)
+}
+
+// clientInfo returns the client identity connections send: the forwarded frontend client's, if any.
+func (f *Factory) clientInfo(ctx context.Context) *mcp.Implementation {
+	if forwarded := component.ClientInfoFromContext(ctx); forwarded != nil {
+		return forwarded
+	}
+	return f.ClientInfo
 }
 
 // runtimeCall runs one operation on r's session within the server timeout,

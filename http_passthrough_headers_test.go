@@ -4,6 +4,9 @@ import (
 	"context"
 	"net/http"
 	"net/http/httptest"
+	"net/http/httputil"
+	"net/url"
+	"sync/atomic"
 	"testing"
 
 	"github.com/modelcontextprotocol/go-sdk/mcp"
@@ -18,9 +21,8 @@ type requestHeadersTransport struct {
 }
 
 func TestCompositePassesSelectedFrontendHeaders(t *testing.T) {
-	required := map[string]string{"X-Unlisted": ""}
 	fixture := testserver.New(t, testserver.Options{
-		Headers: required,
+		Headers: map[string]string{"X-Unlisted": ""},
 		Tools: []testserver.Tool{{
 			Definition: &mcp.Tool{Name: "echo", InputSchema: map[string]any{"type": "object"}},
 			Handler: func(context.Context, *mcp.CallToolRequest) (*mcp.CallToolResult, error) {
@@ -28,9 +30,24 @@ func TestCompositePassesSelectedFrontendHeaders(t *testing.T) {
 			},
 		}},
 	})
+	target, err := url.Parse(fixture.URL)
+	if err != nil {
+		t.Fatal(err)
+	}
+	proxy := httputil.NewSingleHostReverseProxy(target)
+	// The startup catalog's watcher keeps sending requests, so the requirement is switched on atomically.
+	var requireDynamic atomic.Bool
+	checked := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if requireDynamic.Load() && (r.Header.Get("Authorization") != "Bearer configured" || r.Header.Get("X-Tenant") != "tenant-a") {
+			http.Error(w, "missing required fixture header", http.StatusUnauthorized)
+			return
+		}
+		proxy.ServeHTTP(w, r)
+	}))
+	defer checked.Close()
 	composite, err := mmmcp.New(t.Context(), &config.Config{Servers: []config.Server{{
 		Name:               "fixture",
-		URL:                fixture.URL,
+		URL:                checked.URL,
 		Headers:            map[string]string{"Authorization": "Bearer configured"},
 		PassthroughHeaders: []string{"Authorization", "X-Tenant"},
 	}}}, mmmcp.Options{})
@@ -41,8 +58,7 @@ func TestCompositePassesSelectedFrontendHeaders(t *testing.T) {
 
 	// Startup discovery has no frontend request. Require the dynamic headers only
 	// after the initial catalog is compiled.
-	required["Authorization"] = "Bearer configured"
-	required["X-Tenant"] = "tenant-a"
+	requireDynamic.Store(true)
 
 	frontend := httptest.NewServer(composite.HTTPHandler())
 	defer frontend.Close()

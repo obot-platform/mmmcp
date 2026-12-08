@@ -18,16 +18,19 @@ func (c *Composite) featureMiddleware(server *mcp.Server) mcp.Middleware {
 	return func(next mcp.MethodHandler) mcp.MethodHandler {
 		// Each frontend server serves one session; retain its last config snapshot.
 		var (
-			mu                  sync.Mutex
-			previous            *catalog.Catalog
-			previousFingerprint string
-			previousToolSearch  bool
+			mu                 sync.Mutex
+			previous           *catalog.Catalog
+			previousToolSearch bool
 		)
 		handler := func(ctx context.Context, method string, request mcp.Request) (mcp.Result, error) {
 			cfg := c.configForRequest(ctx, request)
 			compiled, fingerprint, err := c.catalogForRequest(ctx, request)
 			if err != nil {
 				return nil, err
+			}
+			if id, ok := ConfigIDFromContext(ctx); ok && fingerprint != "" {
+				// The catalog may have left the cache since it was returned; recording it then would never be undone.
+				c.registry.Track(fingerprint, func() { c.catalogConfigs.add(fingerprint, id) })
 			}
 			toolSearch := cfg.ToolSearch
 
@@ -44,7 +47,8 @@ func (c *Composite) featureMiddleware(server *mcp.Server) mcp.Middleware {
 					mu.Lock()
 					toolsChanged := false
 					setup := previous != nil && setupChanged(previous, compiled)
-					if previous != nil && (previousFingerprint != fingerprint || setup) {
+					// A recompile under the same fingerprint, after an expiry or invalidation, is a different catalog.
+					if previous != nil && (previous != compiled || setup) {
 						// In direct mode, compare definitions after frontend schema omission:
 						// an upstream protocol change can hide or restore output schemas even
 						// when the raw tool definitions are unchanged. Project each snapshot
@@ -59,7 +63,7 @@ func (c *Composite) featureMiddleware(server *mcp.Server) mcp.Middleware {
 						}
 						toolsChanged = previousToolSearch != toolSearch || !reflect.DeepEqual(previousTools, currentTools)
 					}
-					previous, previousFingerprint, previousToolSearch = compiled, fingerprint, toolSearch
+					previous, previousToolSearch = compiled, toolSearch
 					mu.Unlock()
 					if toolsChanged && method != "tools/list" {
 						notifyFeatureChanged(server, component.FeatureTools)

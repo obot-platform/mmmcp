@@ -26,6 +26,9 @@ type Options struct {
 
 	// ClientInfo identifies mmmcp to downstream components. Nil uses mmmcp/dev.
 	ClientInfo *mcp.Implementation
+	// WatchHeaders are sent on every request of the streams that watch components for list changes, so a gateway
+	// in front of a component can tell watching from use: for example, so that watching never wakes an idle server.
+	WatchHeaders map[string]string
 
 	// ForwardClientInfo forwards the frontend client identity to downstream components.
 	// ClientInfo is used when the frontend identity is unavailable.

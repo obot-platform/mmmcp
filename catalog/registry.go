@@ -5,6 +5,7 @@ import (
 	"crypto/sha256"
 	"encoding/hex"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"maps"
 	"slices"
@@ -29,6 +30,9 @@ var (
 
 	// ErrCatalogUnavailable means a search-enabled catalog could not refresh.
 	ErrCatalogUnavailable = fmt.Errorf("CATALOG_UNAVAILABLE: tool catalog refresh failed; retry")
+	// errCatalogDropped means the entry a search-refresh waiter waited on left the cache, as when a watch reported a
+	// change, without a replacement. Get starts over and compiles the catalog again.
+	errCatalogDropped = errors.New("catalog dropped while waiting for its refresh")
 )
 
 // Registry caches immutable catalogs by complete configuration fingerprint.
@@ -55,14 +59,35 @@ type Registry struct {
 	// with its own credentials only reaches the components that challenged.
 	kept map[string]*keptDiscovery
 
-	// invalidations counts InvalidateComponent calls, so a compile that started
-	// before one does not keep features it may have discarded.
+	// invalidations counts InvalidateComponent calls and watcher invalidations, so a
+	// compile that started before one does not keep features it may have discarded.
 	invalidations uint64
+	// seq orders watcher events against discoveries; see watcher.changedAt and registryEntry.since.
+	seq uint64
+
+	hooks Hooks
+	// watch opens watch streams; nil when the discoverer cannot watch components.
+	watch component.Watcher
+	// watchers are keyed by caller and component; see acquireWatcherLocked.
+	watchers map[watchKey]*watcher
+	// watches counts watcher goroutines, and sweeper the sweep goroutine, so Close can wait for them.
+	watches sync.WaitGroup
+	sweeper sync.WaitGroup
+	// idleTTL is idleCatalogTTL, now is time.Now, backoff is watchBackoff, and debounce is refreshDebounce; tests
+	// replace them.
+	idleTTL  time.Duration
+	now      func() time.Time
+	backoff  func(attempt int) time.Duration
+	debounce time.Duration
 }
 
 type keptDiscovery struct {
 	config   *config.Config
 	features map[string]*component.Features
+	keptAt   time.Time
+	// since is r.seq when the oldest of features started to be discovered. Only components a compile discovered,
+	// or found kept, are kept: a seed's age is not known here.
+	since uint64
 }
 
 // keepingDiscoverer serves kept components and records the ones it discovers.
@@ -89,19 +114,45 @@ type registryEntry struct {
 	// failedAt is when a cached discovery failure was recorded. A failed entry
 	// is replaced by the first request after failureTTL.
 	failedAt time.Time
+
+	fingerprint string
+	// family is the configuration's discovery method: "" for every family.
+	family string
+	// components parallels config.Servers once a ready catalog is installed.
+	components []componentState
+	// lastUsed is when a request last used the entry; the sweeper evicts it after idleTTL.
+	lastUsed time.Time
+	// since is r.seq when the oldest features its compile used started to be discovered, or when its compile's
+	// second pass started; see compileChecked.
+	since uint64
 }
 
 // NewRegistry creates a catalog registry.
 func NewRegistry(discoverer component.Discoverer) *Registry {
+	return NewRegistryWithHooks(discoverer, Hooks{})
+}
+
+// NewRegistryWithHooks creates a catalog registry that reports to hooks. When discoverer also implements
+// component.Watcher, cached catalogs watch their components for changes.
+func NewRegistryWithHooks(discoverer component.Discoverer, hooks Hooks) *Registry {
 	ctx, cancel := context.WithCancel(context.Background())
-	return &Registry{
+	r := &Registry{
 		discoverer: discoverer,
 		ctx:        ctx,
 		cancel:     cancel,
 		entries:    make(map[string]*registryEntry),
 		failureTTL: failedDiscoveryTTL,
 		kept:       make(map[string]*keptDiscovery),
+		hooks:      hooks,
+		watchers:   make(map[watchKey]*watcher),
+		idleTTL:    idleCatalogTTL,
+		now:        time.Now,
+		backoff:    watchBackoff,
+		debounce:   refreshDebounce,
 	}
+	r.watch, _ = discoverer.(component.Watcher)
+	r.sweeper.Go(r.sweep)
+	return r
 }
 
 // Fingerprint returns a stable, non-reversible digest of a complete configuration.
@@ -135,9 +186,24 @@ func (r *Registry) Cached(cfg *config.Config) (*Catalog, bool) {
 
 	select {
 	case <-entry.ready:
+		if r.expiredLocked(entry) {
+			return nil, false
+		}
+		entry.lastUsed = r.now()
 		return entry.catalog, entry.catalog != nil && len(entry.catalog.pendingAuthorization) == 0
 	default:
 		return nil, false
+	}
+}
+
+// Track calls fn, with the registry's lock held, if a catalog with fingerprint is cached. Whatever fn records about
+// the catalog is then removed by the OnRemoved hook when the catalog leaves the cache: neither can run between the
+// other's check and its update. fn must not call the registry.
+func (r *Registry) Track(fingerprint string, fn func()) {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	if !r.closed && r.entries[fingerprint] != nil {
+		fn()
 	}
 }
 
@@ -148,25 +214,40 @@ func (r *Registry) Get(ctx context.Context, cfg *config.Config) (*Catalog, strin
 		return nil, "", err
 	}
 
-	entry, created := r.entryForConfig(fingerprint, cfg)
-	if created {
-		// Discovery outlives the request that started it: a client that times out
-		// and retries must find the work in progress (or finished), not restart it.
-		// Request values, including the headers that authenticate component
-		// connections, are retained; only cancellation is detached.
-		go func() {
-			defer r.compiles.Done()
-			r.compileEntry(context.WithoutCancel(ctx), fingerprint, cfg, entry)
-		}()
-	}
+	var (
+		created  bool
+		compiled *Catalog
+	)
+	for {
+		entry, isNew, fresh := r.entryForConfig(fingerprint, cfg)
+		created = isNew
+		if created {
+			// Discovery outlives the request that started it: a client that times out
+			// and retries must find the work in progress (or finished), not restart it.
+			// Request values, including the headers that authenticate component
+			// connections, are retained; only cancellation is detached.
+			go func() {
+				defer r.compiles.Done()
+				r.compileEntry(context.WithoutCancel(ctx), fingerprint, entry, fresh)
+			}()
+		}
 
-	compiled, err := r.waitForCatalog(ctx, fingerprint, entry, cfg.ToolSearch)
+		compiled, err = r.waitForCatalog(ctx, fingerprint, entry, cfg.ToolSearch)
+		// A dropped entry has no catalog to wait for. The next pass waits for a new compile, whose waiters never
+		// look the entry up again, so this ends.
+		if !errors.Is(err, errCatalogDropped) {
+			break
+		}
+	}
 	if !created && needsAuthorization(compiled, err) {
 		// That compile used another request's credentials; discover once with this
 		// one's. Re-entering the cache would retry once per concurrent pending request.
-		compiled, err = r.compileKeeping(ctx, fingerprint, cfg)
+		r.mu.Lock()
+		retry := r.newEntryLocked(fingerprint, cfg)
+		r.mu.Unlock()
+		compiled, err = r.compileChecked(ctx, retry, nil)
 		if err == nil {
-			r.publish(fingerprint, cfg, compiled)
+			r.publish(ctx, retry, compiled)
 		}
 	}
 
@@ -178,15 +259,28 @@ func (r *Registry) Get(ctx context.Context, cfg *config.Config) (*Catalog, strin
 // caller: Close cancels it and waits for it, so this compile does not outlive the
 // registry's owner closing the component factory. Compiles that run on a caller's
 // context (Refresh, a waiter's recompile) are that caller's to cancel and wait for.
-func (r *Registry) compileEntry(ctx context.Context, fingerprint string, cfg *config.Config, entry *registryEntry) {
-	ctx, cancel := context.WithCancel(ctx)
+//
+// fresh holds the still-fresh components of the expired catalog entry replaces,
+// which are not discovered again.
+func (r *Registry) compileEntry(detached context.Context, fingerprint string, entry *registryEntry, fresh map[string]componentState) {
+	ctx, cancel := context.WithCancel(detached)
 	defer cancel()
 	stop := context.AfterFunc(r.ctx, cancel)
 	defer stop()
 
-	compiled, compileErr := r.compileKeeping(ctx, fingerprint, cfg)
+	compiled, compileErr := r.compileChecked(ctx, entry, fresh)
 	r.mu.Lock()
-	defer r.mu.Unlock()
+	removed := false
+	var notify func()
+	defer func() {
+		if removed {
+			r.notifyRemovedLocked([]string{fingerprint})
+		}
+		r.mu.Unlock()
+		if notify != nil {
+			notify()
+		}
+	}()
 	entry.catalog, entry.err = compiled, compileErr
 
 	// Pending catalogs and authorization failures are not cached: they depend on
@@ -201,6 +295,9 @@ func (r *Registry) compileEntry(ctx context.Context, fingerprint string, cfg *co
 			entry.failedAt = time.Now()
 		case compileErr != nil || len(compiled.pendingAuthorization) > 0:
 			delete(r.entries, fingerprint)
+			removed = true
+		default:
+			notify = r.installLocked(detached, entry, fresh)
 		}
 	}
 
@@ -210,6 +307,69 @@ func (r *Registry) compileEntry(ctx context.Context, fingerprint string, cfg *co
 	}
 
 	close(entry.ready)
+}
+
+// compileChecked compiles entry's configuration for ctx's caller, reusing fresh's
+// components and any kept ones, and lowers entry.since to when the oldest
+// features it reuses started to be discovered.
+//
+// A component whose watcher reported a change while it compiled has no catalog
+// to invalidate yet, and the caller, who may be relisting because of that change,
+// would get its features from before it. Such components are discovered once
+// more, reusing the others, and entry.since moves to that second pass's start.
+// The second pass also discovers again every component whose stream was
+// acknowledged since entry.since: once since moves, nothing else would show that
+// its features may predate the stream. A component that changes again even then
+// is installed expired instead. fresh loses the components discovered again.
+func (r *Registry) compileChecked(ctx context.Context, entry *registryEntry, fresh map[string]componentState) (*Catalog, error) {
+	seed := make(map[string]*component.Features, len(fresh))
+	for key, cs := range fresh {
+		seed[key] = cs.features
+	}
+	compiled, oldest, err := r.compileKeeping(ctx, entry.fingerprint, entry.config, seed)
+	r.mu.Lock()
+	entry.since = min(entry.since, oldest)
+	if err != nil || len(compiled.pendingAuthorization) > 0 {
+		r.mu.Unlock()
+		return compiled, err
+	}
+	changed := make(map[string]bool)
+	for _, server := range entry.config.Servers {
+		if key := serverKey(server); len(r.changedLocked(ctx, entry, server, fresh[key].watcher)) > 0 {
+			changed[key] = true
+		}
+	}
+	if len(changed) > 0 {
+		for _, server := range entry.config.Servers {
+			key := serverKey(server)
+			wk, _ := r.watchKey(ctx, entry.fingerprint, server)
+			for _, w := range []*watcher{fresh[key].watcher, r.watchers[wk]} {
+				if w != nil && w.ackedAt > entry.since {
+					changed[key] = true
+				}
+			}
+		}
+		entry.since = r.seq
+	}
+	r.mu.Unlock()
+	if len(changed) == 0 {
+		return compiled, nil
+	}
+
+	seed = make(map[string]*component.Features, len(entry.config.Servers))
+	for i, server := range entry.config.Servers {
+		if key := serverKey(server); changed[key] {
+			// Rediscovered now, so it takes new freshness at install.
+			delete(fresh, key)
+		} else {
+			seed[key] = compiled.discovered[i]
+		}
+	}
+	compiled, oldest, err = r.compileKeeping(ctx, entry.fingerprint, entry.config, seed)
+	r.mu.Lock()
+	entry.since = min(entry.since, oldest)
+	r.mu.Unlock()
+	return compiled, err
 }
 
 // needsAuthorization reports whether a compile ended waiting on a component's
@@ -225,17 +385,27 @@ func needsAuthorization(compiled *Catalog, err error) bool {
 // A kept component is shared by every request with this configuration, as a
 // ready catalog is: one discovered with a user's credentials is reused for a
 // user without them, who gets its 401 on the call instead of during discovery.
-func (r *Registry) compileKeeping(ctx context.Context, fingerprint string, cfg *config.Config) (*Catalog, error) {
+//
+// seed adds components, by serverKey, that are reused the same way.
+//
+// oldest is r.seq when the oldest kept component reused, or this compile, started
+// to discover: a change since then may be missing from the catalog.
+func (r *Registry) compileKeeping(ctx context.Context, fingerprint string, cfg *config.Config, seed map[string]*component.Features) (compiled *Catalog, oldest uint64, err error) {
 	r.mu.Lock()
-	discoverer := &keepingDiscoverer{discoverer: r.discoverer, found: make(map[string]*component.Features)}
-	if kept := r.kept[fingerprint]; kept != nil {
+	discoverer := &keepingDiscoverer{discoverer: r.discoverer, kept: seed, found: make(map[string]*component.Features)}
+	oldest = r.seq
+	kept := r.kept[fingerprint]
+	if kept != nil {
 		// Never mutated once stored, so it is read without the lock.
-		discoverer.kept = kept.features
+		discoverer.kept = make(map[string]*component.Features, len(seed)+len(kept.features))
+		maps.Copy(discoverer.kept, seed)
+		maps.Copy(discoverer.kept, kept.features)
+		oldest = min(oldest, kept.since)
 	}
 	invalidations := r.invalidations
 	r.mu.Unlock()
 
-	compiled, err := compile(ctx, cfg, discoverer, cfg.DeferAuthorization)
+	compiled, err = compile(ctx, cfg, discoverer, cfg.DeferAuthorization)
 
 	r.mu.Lock()
 	defer r.mu.Unlock()
@@ -248,12 +418,16 @@ func (r *Registry) compileKeeping(ctx context.Context, fingerprint string, cfg *
 			delete(r.kept, fingerprint)
 		}
 	case r.invalidations == invalidations:
-		features := make(map[string]*component.Features, len(discoverer.kept)+len(discoverer.found))
-		maps.Copy(features, discoverer.kept)
+		// Seeds are not kept: a later compile reusing them could not tell how old
+		// they are, so it discovers them again.
+		features := make(map[string]*component.Features, len(discoverer.found))
+		if kept != nil {
+			maps.Copy(features, kept.features)
+		}
 		maps.Copy(features, discoverer.found)
-		r.kept[fingerprint] = &keptDiscovery{config: cfg, features: features}
+		r.kept[fingerprint] = &keptDiscovery{config: cfg, features: features, keptAt: r.now(), since: oldest}
 	}
-	return compiled, err
+	return compiled, oldest, err
 }
 
 // serverKey identifies a component by its whole configuration: programmatic
@@ -284,42 +458,71 @@ func (d *keepingDiscoverer) Discover(ctx context.Context, server config.Server) 
 	return features, err
 }
 
-// publish caches a ready catalog a waiter discovered for itself, the same as a first
-// compile would, unless another entry has taken its place since.
-func (r *Registry) publish(fingerprint string, cfg *config.Config, compiled *Catalog) {
-	r.mu.Lock()
-	defer r.mu.Unlock()
-	if r.closed {
-		return
+// publish caches entry, with the ready catalog a waiter compiled for itself through
+// compileChecked, the same as a first compile would, unless another entry has
+// taken its place since.
+func (r *Registry) publish(ctx context.Context, entry *registryEntry, compiled *Catalog) {
+	notify := func() func() {
+		r.mu.Lock()
+		defer r.mu.Unlock()
+		if r.closed {
+			return nil
+		}
+		compiled.StartSearchIndex(r.ctx)
+		if len(compiled.pendingAuthorization) > 0 || r.entries[entry.fingerprint] != nil {
+			return nil
+		}
+		entry.catalog = compiled
+		close(entry.ready)
+		r.entries[entry.fingerprint] = entry
+		return r.installLocked(ctx, entry, nil)
+	}()
+	if notify != nil {
+		notify()
 	}
-	compiled.StartSearchIndex(r.ctx)
-	if len(compiled.pendingAuthorization) > 0 || r.entries[fingerprint] != nil {
-		return
+}
+
+// newEntryLocked returns an entry for cfg, not yet ready. The caller holds r.mu.
+func (r *Registry) newEntryLocked(fingerprint string, cfg *config.Config) *registryEntry {
+	entry := &registryEntry{ready: make(chan struct{}), config: cfg, fingerprint: fingerprint, lastUsed: r.now(), since: r.seq}
+	if len(cfg.Servers) > 0 {
+		// requestCatalogConfig gives every component of a configuration the same method.
+		entry.family = cfg.Servers[0].DiscoveryMethod
 	}
-	ready := make(chan struct{})
-	close(ready)
-	r.entries[fingerprint] = &registryEntry{ready: ready, catalog: compiled, config: cfg}
+	return entry
 }
 
 // entryForConfig returns the entry for fingerprint, creating it for the caller
 // to compile if needed. A closed registry starts no compile: it returns an
 // uncached entry already failed with context.Canceled: Close has already waited
 // for the compiles started before it, so one started now could outlive the factory.
-func (r *Registry) entryForConfig(fingerprint string, cfg *config.Config) (entry *registryEntry, created bool) {
+//
+// An entry with a component past its freshness is replaced too, by a compile
+// that discovers only the expired components: fresh returns the others. The
+// replacement is compiled for the caller, like a first compile, so a failed
+// rediscovery fails the request rather than serving a partial catalog. An entry
+// with a refresh pending or running is not replaced until the refresh installs:
+// the replacement would reuse features from before the change it refreshes.
+func (r *Registry) entryForConfig(fingerprint string, cfg *config.Config) (entry *registryEntry, created bool, fresh map[string]componentState) {
 	r.mu.Lock()
 	defer r.mu.Unlock()
 	if r.closed {
 		entry = &registryEntry{ready: make(chan struct{}), config: cfg, err: context.Canceled}
 		close(entry.ready)
-		return entry, false
+		return entry, false, nil
 	}
 	if entry := r.entries[fingerprint]; entry != nil && !r.failureExpired(entry) {
-		return entry, false
+		if !r.expiredLocked(entry) || entry.refreshing || entry.timer != nil {
+			entry.lastUsed = r.now()
+			return entry, false, nil
+		}
+		fresh = entry.freshComponents(r.now())
+		r.dropEntryLocked(entry)
 	}
-	entry = &registryEntry{ready: make(chan struct{}), config: cfg}
+	entry = r.newEntryLocked(fingerprint, cfg)
 	r.entries[fingerprint] = entry
 	r.compiles.Add(1)
-	return entry, true
+	return entry, true, fresh
 }
 
 // failureExpired reports whether entry holds a cached failure older than
@@ -350,7 +553,7 @@ func (r *Registry) waitForCatalog(ctx context.Context, fingerprint string, entry
 			entry.refreshDone = make(chan struct{})
 		}
 		if !entry.refreshing && entry.timer == nil {
-			entry.timer = time.AfterFunc(refreshDebounce, func() { r.runRefresh(fingerprint) })
+			entry.timer = time.AfterFunc(r.debounce, func() { r.runRefresh(fingerprint) })
 		}
 		return nil, entry.refreshDone, nil
 	}()
@@ -364,8 +567,16 @@ func (r *Registry) waitForCatalog(ctx context.Context, fingerprint string, entry
 	}
 
 	r.mu.Lock()
-	defer r.mu.Unlock()
 	current := r.entries[fingerprint]
+	if current != nil && current != entry {
+		r.mu.Unlock()
+		// The entry was replaced, as when one of its components expired, by one that may not be compiled yet.
+		return r.waitForCatalog(ctx, fingerprint, current, toolSearch)
+	}
+	defer r.mu.Unlock()
+	if current == nil && !r.closed {
+		return nil, errCatalogDropped
+	}
 	if current == nil || current.stale {
 		return nil, ErrCatalogUnavailable
 	}
@@ -421,6 +632,9 @@ func (r *Registry) Refresh(ctx context.Context, cfg *config.Config) (*Catalog, s
 		}
 	}
 
+	r.mu.Lock()
+	since := r.seq
+	r.mu.Unlock()
 	// Refreshes never defer: a 401 keeps the installed snapshot.
 	compiled, err := compile(ctx, cfg, r.discoverer, false)
 
@@ -432,7 +646,7 @@ func (r *Registry) Refresh(ctx context.Context, cfg *config.Config) (*Catalog, s
 		if r.closed {
 			return nil, fingerprint, context.Canceled
 		}
-		r.finishRefresh(fingerprint, current, compiled, err)
+		r.finishRefresh(fingerprint, current, compiled, err, since)
 		return compiled, fingerprint, err
 	}
 	if err != nil {
@@ -445,26 +659,31 @@ func (r *Registry) Refresh(ctx context.Context, cfg *config.Config) (*Catalog, s
 		}
 		return nil, fingerprint, err
 	}
-	entry := &registryEntry{
-		ready:   make(chan struct{}),
-		catalog: compiled,
-		config:  cfg,
-	}
-	close(entry.ready)
 	compiled.StartSearchIndex(r.ctx)
-	old := func() *registryEntry {
+	old, notify := func() (*registryEntry, func()) {
 		r.mu.Lock()
 		defer r.mu.Unlock()
+		entry := r.newEntryLocked(fingerprint, cfg)
+		entry.since = since
+		entry.catalog = compiled
+		close(entry.ready)
 		old := r.entries[fingerprint]
 		r.entries[fingerprint] = entry
-		if old != nil && old.refreshDone != nil {
-			close(old.refreshDone)
-			old.refreshDone = nil
+		notify := r.installLocked(ctx, entry, nil)
+		if old != nil {
+			r.releaseLocked(old)
+			if old.refreshDone != nil {
+				close(old.refreshDone)
+				old.refreshDone = nil
+			}
 		}
-		return old
+		return old, notify
 	}()
 	if old != nil {
 		old.catalog.StopSearchIndex()
+	}
+	if notify != nil {
+		notify()
 	}
 	return compiled, fingerprint, nil
 }
@@ -472,8 +691,12 @@ func (r *Registry) Refresh(ctx context.Context, cfg *config.Config) (*Catalog, s
 // InvalidateComponent drops all discovery views containing a component. Rediscovery
 // happens on the next request with that request's credentials, not in a background probe.
 func (r *Registry) InvalidateComponent(name string) {
+	var removed []string
 	r.mu.Lock()
-	defer r.mu.Unlock()
+	defer func() {
+		r.notifyRemovedLocked(removed)
+		r.mu.Unlock()
+	}()
 
 	r.invalidations++
 	for fingerprint, kept := range r.kept {
@@ -483,27 +706,9 @@ func (r *Registry) InvalidateComponent(name string) {
 	}
 
 	for fingerprint, entry := range r.entries {
-		if entry.config == nil {
-			continue
-		}
-
-		for _, server := range entry.config.Servers {
-			if server.Name != name {
-				continue
-			}
-
-			delete(r.entries, fingerprint)
-			entry.catalog.StopSearchIndex()
-			if entry.timer != nil {
-				entry.timer.Stop()
-			}
-
-			if entry.refreshDone != nil {
-				close(entry.refreshDone)
-				entry.refreshDone = nil
-			}
-
-			break
+		if entry.config != nil && slices.ContainsFunc(entry.config.Servers, func(server config.Server) bool { return server.Name == name }) {
+			r.dropEntryLocked(entry)
+			removed = append(removed, fingerprint)
 		}
 	}
 }
@@ -532,9 +737,9 @@ func (r *Registry) RequestRefresh(fingerprint string, callback func(bool)) {
 		return
 	}
 	if entry.timer == nil {
-		entry.timer = time.AfterFunc(refreshDebounce, func() { r.runRefresh(fingerprint) })
+		entry.timer = time.AfterFunc(r.debounce, func() { r.runRefresh(fingerprint) })
 	} else {
-		entry.timer.Reset(refreshDebounce)
+		entry.timer.Reset(r.debounce)
 	}
 	r.mu.Unlock()
 }
@@ -552,6 +757,7 @@ func (r *Registry) runRefresh(fingerprint string) {
 	cfg := entry.config
 	callbacks := entry.callbacks
 	entry.callbacks = nil
+	since := r.seq
 	// Counted like an initial compile: Close cancels it through r.ctx and waits.
 	r.compiles.Add(1)
 	r.mu.Unlock()
@@ -560,7 +766,7 @@ func (r *Registry) runRefresh(fingerprint string) {
 
 	r.mu.Lock()
 	if r.entries[fingerprint] == entry {
-		r.finishRefresh(fingerprint, entry, compiled, err)
+		r.finishRefresh(fingerprint, entry, compiled, err, since)
 	}
 	r.mu.Unlock()
 
@@ -573,14 +779,25 @@ func (r *Registry) runRefresh(fingerprint string) {
 }
 
 // finishRefresh installs a successful snapshot and releases Get waiters once
-// no further notification refresh is pending. The caller holds r.mu.
-func (r *Registry) finishRefresh(fingerprint string, entry *registryEntry, compiled *Catalog, err error) {
+// no further notification refresh is pending. since is r.seq when the refresh
+// started. The caller holds r.mu.
+func (r *Registry) finishRefresh(fingerprint string, entry *registryEntry, compiled *Catalog, err error, since uint64) {
 	if err == nil {
 		compiled.StartSearchIndex(r.ctx)
 		old := entry.catalog
 		entry.catalog = compiled
 		entry.err = nil
 		old.StopSearchIndex()
+		// The refresh discovered every component again: an expiry recompile reuses their features, which must be
+		// the refreshed ones, and they are fresh from now.
+		if len(compiled.discovered) == len(entry.components) {
+			now := r.now()
+			for i := range entry.components {
+				cs := &entry.components[i]
+				cs.features = compiled.discovered[i]
+				cs.freshUntil = now.Add(freshFor(cs.features.TTL, entry.family, cs.watchedLocked(entry.family, since)))
+			}
+		}
 	}
 	entry.refreshing = false
 	pending := entry.pending
@@ -593,7 +810,7 @@ func (r *Registry) finishRefresh(fingerprint string, entry *registryEntry, compi
 		}
 	}
 	if pending && !r.closed {
-		entry.timer = time.AfterFunc(refreshDebounce, func() { r.runRefresh(fingerprint) })
+		entry.timer = time.AfterFunc(r.debounce, func() { r.runRefresh(fingerprint) })
 	}
 }
 
@@ -618,9 +835,11 @@ func (r *Registry) Close() {
 		}
 	}
 	r.mu.Unlock()
-	// Initial compiles and notification refreshes are cancelled by r.cancel
-	// above; wait so none still discovers once Close returns.
+	// Initial compiles, notification refreshes, watchers and the sweeper are
+	// cancelled by r.cancel above; wait so none still runs once Close returns.
 	r.compiles.Wait()
+	r.watches.Wait()
+	r.sweeper.Wait()
 }
 
 func canonicalConfig(cfg config.Config) config.Config {
