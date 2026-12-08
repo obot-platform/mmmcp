@@ -61,7 +61,10 @@ func TestOperationScopedDeferredChallenges(t *testing.T) {
 					req.Header = r.Header.Clone()
 					resp, err := http.DefaultClient.Do(req)
 					if err != nil {
-						t.Error(err)
+						// A watcher's stream ends with the composite.
+						if r.Context().Err() == nil {
+							t.Error(err)
+						}
 						w.WriteHeader(http.StatusInternalServerError)
 
 						return

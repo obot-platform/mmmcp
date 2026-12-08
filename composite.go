@@ -38,6 +38,7 @@ type Composite struct {
 	activity                  httpActivityRegistry
 	bindings                  frontendBindings
 	toolSubscriptions         configToolSubscriptions
+	catalogConfigs            catalogConfigs
 	authorizationErrors       sync.Map
 	stores                    *storage.Registry
 	defaultStore              storage.Store
@@ -73,9 +74,10 @@ func New(ctx context.Context, cfg *config.Config, opts Options) (*Composite, err
 		return nil, err
 	}
 	httpFactory := componenthttp.NewFactory(componenthttp.FactoryOptions{
-		HTTPClient: opts.HTTPClient,
-		OAuth:      opts.OAuth,
-		ClientInfo: opts.ClientInfo,
+		HTTPClient:   opts.HTTPClient,
+		OAuth:        opts.OAuth,
+		ClientInfo:   opts.ClientInfo,
+		WatchHeaders: opts.WatchHeaders,
 	})
 	stdioFactory := componentstdio.NewFactory(componentstdio.Options{
 		Logger:            opts.Logger,
@@ -84,29 +86,32 @@ func New(ctx context.Context, cfg *config.Config, opts Options) (*Composite, err
 		ClientInfo:        opts.ClientInfo,
 	})
 	factory := component.NewRoutingFactory(httpFactory, stdioFactory)
-	registry := catalog.NewRegistry(factory)
-	_, defaultCatalogFingerprint, err := registry.Get(ctx, cfg)
+	c := &Composite{
+		defaultConfig: cfg,
+		factory:       factory,
+		pageSize:      opts.PageSize,
+		stores:        stores,
+		defaultStore:  defaultStore,
+		serverOptions: opts,
+		startedAt:     time.Now(),
+		stdioCancels:  make(map[uint64]context.CancelFunc),
+	}
+	// The hooks use only fields that are ready as zero values, so they may run during the first Get.
+	c.registry = catalog.NewRegistryWithHooks(factory, catalog.Hooks{
+		CallerKey: CallerKeyFromContext,
+		OnChanged: c.notifyCatalogChanged,
+		OnRemoved: c.catalogConfigs.remove,
+	})
+	_, defaultCatalogFingerprint, err := c.registry.Get(ctx, cfg)
 	if err != nil {
-		registry.Close()
+		c.registry.Close()
 		_ = factory.Close()
 		_ = stores.Close()
 		return nil, err
 	}
-
-	c := &Composite{
-		defaultConfig:             cfg,
-		registry:                  registry,
-		factory:                   factory,
-		pool:                      component.NewPool(factory),
-		sharedPool:                component.NewSharedPool(factory, cmp.Or(opts.StatelessRuntimeIdleTimeout, defaultStatelessRuntimeIdleTimeout)),
-		pageSize:                  opts.PageSize,
-		stores:                    stores,
-		defaultStore:              defaultStore,
-		serverOptions:             opts,
-		startedAt:                 time.Now(),
-		defaultCatalogFingerprint: defaultCatalogFingerprint,
-		stdioCancels:              make(map[uint64]context.CancelFunc),
-	}
+	c.defaultCatalogFingerprint = defaultCatalogFingerprint
+	c.pool = component.NewPool(factory)
+	c.sharedPool = component.NewSharedPool(factory, cmp.Or(opts.StatelessRuntimeIdleTimeout, defaultStatelessRuntimeIdleTimeout))
 	c.events = storage.NewEventAdapter(stores, func(ctx context.Context) string {
 		return effectiveDSN(ctx, c.serverOptions.DSN)
 	})

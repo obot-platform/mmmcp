@@ -35,6 +35,11 @@ type Features struct {
 	Prompts           []*mcp.Prompt
 	Resources         []*mcp.Resource
 	ResourceTemplates []*mcp.ResourceTemplate
+	// TTL is the smallest ttlMs among the list results discovery read. It is zero when no list was read, or a result
+	// carried a ttlMs of zero or none.
+	TTL time.Duration
+	// ListChanged is the families whose list_changed notifications the component declares it sends.
+	ListChanged ListChangedFamilies
 }
 
 // Discoverer discovers every supported feature exposed by a component.
