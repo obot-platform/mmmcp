@@ -327,45 +327,104 @@ func (c *Composite) unsubscribe(ctx context.Context, req *mcp.UnsubscribeRequest
 }
 
 // invoke runs one component operation: on the frontend session's pooled
-// runtime when the frontend is stateful, otherwise on a fresh session. A
-// stateful operation that failed with component.ErrRuntimeEnded never reached
-// the component, so it is retried once on a replacement runtime.
+// runtime when the frontend is stateful; on a runtime shared by the caller's
+// stateless requests when the request carries a caller key; otherwise on a
+// fresh session. A pooled operation that failed with component.ErrRuntimeEnded
+// never reached the component, so it is retried once on a replacement runtime.
 func invoke[T any](ctx context.Context, c *Composite, request mcp.Request, server config.Server, stateless func(component.Invoker) (T, error), stateful func(component.Runtime) (T, error), prefix string) (T, error) {
 	if frontend, ok := request.GetSession().(*mcp.ServerSession); ok && frontend.ID() != "" {
 		frontendActivity := c.bindFrontendActivity(frontend)
-		for attempt := 0; ; attempt++ {
-			runtime, release, err := c.acquireRuntime(ctx, request, frontend, server, prefix, frontendActivity)
-			if err != nil {
-				var zero T
-				return zero, err
-			}
-			result, err := stateful(runtime)
-			release()
-			if attempt > 0 || !errors.Is(err, component.ErrRuntimeEnded) {
-				return result, err
-			}
-			// Wait for the runtime to report its end, so Acquire replaces it.
-			if done, ok := runtime.(component.DoneRuntime); ok {
-				select {
-				case <-done.Done():
-				case <-ctx.Done():
-					return result, err
-				}
-			}
+		return withPooledRuntime(ctx, func() (component.Runtime, func(), error) {
+			return c.acquireRuntime(ctx, request, frontend, server, prefix, frontendActivity)
+		}, stateful)
+	}
+	if key, ok := c.sharedRuntimeKey(ctx, request, server); ok {
+		result, err := withPooledRuntime(ctx, func() (component.Runtime, func(), error) {
+			return c.sharedPool.Acquire(ctx, key, server, component.RuntimeOptions{
+				IdleTimeout:          c.configForRequest(ctx, request).IdleTimeout,
+				Callbacks:            component.Callbacks{Component: server.Name},
+				DisableStandaloneSSE: true,
+			})
+		}, stateful)
+		// A caller over its client identities runs the request on a fresh session, which ends with the request.
+		if !errors.Is(err, component.ErrTooManyClientIdentities) {
+			return result, err
 		}
 	}
 	return stateless(c.factory)
 }
 
-// Discovery selection changes catalog contents, not the user's upstream session.
-func (c *Composite) acquireRuntime(ctx context.Context, request mcp.Request, frontend *mcp.ServerSession, server config.Server, prefix string, activity int) (component.Runtime, func(), error) {
-	cfg := c.configForRequest(ctx, request)
-	if extra := request.GetExtra(); extra != nil && extra.Header != nil {
-		if selection, ok := c.requestConfigs.get(extra.Header.Get(privateConfigHeader)); ok && selection.runtimeConfig != nil {
-			cfg = selection.runtimeConfig
+// withPooledRuntime runs operation on an acquired runtime, retrying once on a
+// replacement when the runtime ended before the operation reached the component.
+func withPooledRuntime[T any](ctx context.Context, acquire func() (component.Runtime, func(), error), operation func(component.Runtime) (T, error)) (T, error) {
+	for attempt := 0; ; attempt++ {
+		runtime, release, err := acquire()
+		if err != nil {
+			var zero T
+			return zero, err
+		}
+		result, err := operation(runtime)
+		release()
+		if attempt > 0 || !errors.Is(err, component.ErrRuntimeEnded) {
+			return result, err
+		}
+		// Wait for the runtime to report its end, so Acquire replaces it.
+		if done, ok := runtime.(component.DoneRuntime); ok {
+			select {
+			case <-done.Done():
+			case <-ctx.Done():
+				return result, err
+			}
 		}
 	}
+}
 
+// sharedRuntimeKey returns the key of the runtime a stateless request may share with the caller's other
+// stateless requests, and false when it must use a fresh session: the embedding application supplied no caller
+// key, the component isn't HTTP, the request subscribes or unsubscribes, whose resource update stream a
+// stateless frontend has nowhere to deliver, or the client's name and version are longer than
+// maxSharedClientInfoBytes, which a pooled runtime's key would keep until it idles out.
+func (c *Composite) sharedRuntimeKey(ctx context.Context, request mcp.Request, server config.Server) (component.SharedKey, bool) {
+	caller, ok := CallerKeyFromContext(ctx)
+	if !ok || server.URL == "" {
+		return component.SharedKey{}, false
+	}
+	switch request.(type) {
+	case *mcp.SubscribeRequest, *mcp.UnsubscribeRequest:
+		return component.SharedKey{}, false
+	}
+	fingerprint, err := catalog.Fingerprint(c.runtimeConfigForRequest(ctx, request))
+	if err != nil {
+		return component.SharedKey{}, false
+	}
+	key := component.SharedKey{
+		Caller:      caller,
+		Fingerprint: fingerprint,
+		Component:   server.Name,
+	}
+	key.ConfigID, _ = ConfigIDFromContext(ctx)
+	if info := component.ClientInfoFromContext(ctx); info != nil {
+		if len(info.Name)+len(info.Version) > maxSharedClientInfoBytes {
+			return component.SharedKey{}, false
+		}
+		key.ClientName, key.ClientVersion = info.Name, info.Version
+	}
+	return key, true
+}
+
+// runtimeConfigForRequest returns the configuration a request's component runtimes are opened for. Discovery
+// selection changes catalog contents, not the user's upstream session.
+func (c *Composite) runtimeConfigForRequest(ctx context.Context, request mcp.Request) *config.Config {
+	if extra := request.GetExtra(); extra != nil && extra.Header != nil {
+		if selection, ok := c.requestConfigs.get(extra.Header.Get(privateConfigHeader)); ok && selection.runtimeConfig != nil {
+			return selection.runtimeConfig
+		}
+	}
+	return c.configForRequest(ctx, request)
+}
+
+func (c *Composite) acquireRuntime(ctx context.Context, request mcp.Request, frontend *mcp.ServerSession, server config.Server, prefix string, activity int) (component.Runtime, func(), error) {
+	cfg := c.runtimeConfigForRequest(ctx, request)
 	fingerprint, err := catalog.Fingerprint(cfg)
 	if err != nil {
 		return nil, nil, err

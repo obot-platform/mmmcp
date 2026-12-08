@@ -12,6 +12,13 @@ import (
 	"github.com/obot-platform/mmmcp/storage"
 )
 
+const (
+	defaultStatelessRuntimeIdleTimeout = 5 * time.Minute
+	// maxSharedClientInfoBytes bounds the client name and version a shared runtime's key keeps. A request whose
+	// client identity is longer runs on a session of its own.
+	maxSharedClientInfoBytes = 256
+)
+
 // Options configures the composite runtime.
 type Options struct {
 	Logger     *slog.Logger
@@ -48,6 +55,11 @@ type Options struct {
 
 	// Storage controls SQL connection pools, data location, and event retention.
 	Storage storage.Options
+
+	// StatelessRuntimeIdleTimeout is how long a component connection that stateless requests share stays open
+	// unused. Zero means five minutes. Requests share connections only when their context carries a caller key
+	// (ContextWithCallerKey).
+	StatelessRuntimeIdleTimeout time.Duration
 }
 
 // AuthorizationURL identifies a component sign-in link shown by the authorization tool.
