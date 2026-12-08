@@ -4,6 +4,7 @@ package component
 
 import (
 	"context"
+	"encoding/json"
 	"errors"
 	"net/http"
 	"slices"
@@ -24,6 +25,11 @@ var (
 	// downstream session ended before the request reached the component, so it
 	// is safe to retry on a replacement runtime.
 	ErrRuntimeEnded = errors.New("component runtime ended")
+
+	// relayedClientCapabilities are the frontend client capabilities whose
+	// requests a stateless frontend can answer: a component's input requests for
+	// them cross the composite boundary unchanged in multi-round-trip results.
+	relayedClientCapabilities = []string{"elicitation", "sampling", "roots"}
 )
 
 // Features is a complete component discovery snapshot.
@@ -216,7 +222,10 @@ func (c valueSuppressingContext) Value(key any) any {
 
 // DownstreamMeta removes transport-owned frontend metadata while preserving
 // application metadata forwarded to a downstream component. The downstream
-// client session injects values appropriate for its negotiated protocol.
+// client session injects the protocol version and client info appropriate for
+// its negotiated protocol. Of the frontend's client capabilities, it keeps the
+// ones the composite relays, so a component asks for input only when the
+// frontend can provide it, and asks when it can.
 func DownstreamMeta(meta mcp.Meta) mcp.Meta {
 	_, hasVersion := meta[mcp.MetaKeyProtocolVersion]
 	_, hasInfo := meta[mcp.MetaKeyClientInfo]
@@ -227,10 +236,31 @@ func DownstreamMeta(meta mcp.Meta) mcp.Meta {
 	clean := make(mcp.Meta, len(meta))
 	for key, value := range meta {
 		switch key {
-		case mcp.MetaKeyProtocolVersion, mcp.MetaKeyClientInfo, mcp.MetaKeyClientCapabilities:
+		case mcp.MetaKeyProtocolVersion, mcp.MetaKeyClientInfo:
+		case mcp.MetaKeyClientCapabilities:
+			clean[key] = relayedCapabilities(value)
 		default:
 			clean[key] = value
 		}
 	}
 	return clean
+}
+
+// relayedCapabilities returns the relayed subset of frontend client
+// capabilities. The result is never nil: an empty object keeps the downstream
+// session from advertising the composite's own capabilities instead.
+func relayedCapabilities(value any) map[string]any {
+	capabilities, ok := value.(map[string]any)
+	if !ok {
+		if data, err := json.Marshal(value); err == nil {
+			_ = json.Unmarshal(data, &capabilities)
+		}
+	}
+	relayed := make(map[string]any, len(relayedClientCapabilities))
+	for _, name := range relayedClientCapabilities {
+		if capability, ok := capabilities[name]; ok && capability != nil {
+			relayed[name] = capability
+		}
+	}
+	return relayed
 }

@@ -79,16 +79,37 @@ func TestClientInfoSnapshot(t *testing.T) {
 
 func TestDownstreamMetaRemovesFrontendProtocolMetadata(t *testing.T) {
 	meta := mcp.Meta{
-		mcp.MetaKeyProtocolVersion:    "2026-07-28",
-		mcp.MetaKeyClientInfo:         map[string]any{"name": "frontend"},
-		mcp.MetaKeyClientCapabilities: map[string]any{"tools": map[string]any{}},
-		"application":                 "preserved",
+		mcp.MetaKeyProtocolVersion: "2026-07-28",
+		mcp.MetaKeyClientInfo:      map[string]any{"name": "frontend"},
+		mcp.MetaKeyClientCapabilities: map[string]any{
+			"elicitation":  map[string]any{"form": map[string]any{}},
+			"sampling":     map[string]any{},
+			"roots":        map[string]any{"listChanged": true},
+			"experimental": map[string]any{"frontend-only": map[string]any{}},
+		},
+		"application": "preserved",
 	}
 	clean := DownstreamMeta(meta)
-	if len(clean) != 1 || clean["application"] != "preserved" {
-		t.Fatalf("DownstreamMeta() = %#v, want only application metadata", clean)
+	want := mcp.Meta{
+		mcp.MetaKeyClientCapabilities: map[string]any{
+			"elicitation": map[string]any{"form": map[string]any{}},
+			"sampling":    map[string]any{},
+			"roots":       map[string]any{"listChanged": true},
+		},
+		"application": "preserved",
 	}
-	if len(meta) != 4 {
+	if !reflect.DeepEqual(clean, want) {
+		t.Fatalf("DownstreamMeta() = %#v, want %#v", clean, want)
+	}
+	if len(meta) != 4 || len(meta[mcp.MetaKeyClientCapabilities].(map[string]any)) != 4 {
 		t.Fatal("DownstreamMeta mutated its input")
+	}
+}
+
+func TestDownstreamMetaKeepsEmptyCapabilitiesWhenNoneAreRelayed(t *testing.T) {
+	clean := DownstreamMeta(mcp.Meta{mcp.MetaKeyClientCapabilities: map[string]any{"experimental": map[string]any{}}})
+	capabilities, ok := clean[mcp.MetaKeyClientCapabilities].(map[string]any)
+	if !ok || len(capabilities) != 0 {
+		t.Fatalf("client capabilities = %#v, want an empty object", clean[mcp.MetaKeyClientCapabilities])
 	}
 }

@@ -47,11 +47,24 @@ func NewClient(implementation *mcp.Implementation, callbacks Callbacks) *mcp.Cli
 		}
 	}
 	if callbacks.Frontend != nil {
-		options.CreateMessageWithToolsHandler = func(ctx context.Context, req *mcp.CreateMessageWithToolsRequest) (*mcp.CreateMessageWithToolsResult, error) { //nolint:staticcheck // Required to proxy sampling for legacy MCP versions.
-			return callbacks.Frontend.CreateMessageWithTools(ctx, req.Params) //nolint:staticcheck // Required to proxy sampling for legacy MCP versions.
+		// Advertise only what the frontend declared, so a component never
+		// requests input the frontend cannot provide.
+		frontend := frontendCapabilities(callbacks.Frontend)
+		options.Capabilities = &mcp.ClientCapabilities{
+			Roots:       frontend.Roots,    //nolint:staticcheck // Required to proxy roots for legacy MCP versions.
+			RootsV2:     frontend.RootsV2,  //nolint:staticcheck // Required to proxy roots for legacy MCP versions.
+			Sampling:    frontend.Sampling, //nolint:staticcheck // Required to proxy sampling for legacy MCP versions.
+			Elicitation: frontend.Elicitation,
 		}
-		options.ElicitationHandler = func(ctx context.Context, req *mcp.ElicitRequest) (*mcp.ElicitResult, error) {
-			return callbacks.Frontend.Elicit(ctx, req.Params)
+		if frontend.Sampling != nil { //nolint:staticcheck // Required to proxy sampling for legacy MCP versions.
+			options.CreateMessageWithToolsHandler = func(ctx context.Context, req *mcp.CreateMessageWithToolsRequest) (*mcp.CreateMessageWithToolsResult, error) { //nolint:staticcheck // Required to proxy sampling for legacy MCP versions.
+				return callbacks.Frontend.CreateMessageWithTools(ctx, req.Params) //nolint:staticcheck // Required to proxy sampling for legacy MCP versions.
+			}
+		}
+		if frontend.Elicitation != nil {
+			options.ElicitationHandler = func(ctx context.Context, req *mcp.ElicitRequest) (*mcp.ElicitResult, error) {
+				return callbacks.Frontend.Elicit(ctx, req.Params)
+			}
 		}
 	}
 
@@ -75,6 +88,15 @@ func NewClient(implementation *mcp.Implementation, callbacks Callbacks) *mcp.Cli
 		}
 	})
 	return client
+}
+
+// frontendCapabilities returns the client capabilities the frontend declared
+// when it initialized its session, or none if it has not.
+func frontendCapabilities(frontend *mcp.ServerSession) mcp.ClientCapabilities {
+	if params := frontend.InitializeParams(); params != nil && params.Capabilities != nil {
+		return *params.Capabilities
+	}
+	return mcp.ClientCapabilities{}
 }
 
 func unsupportedDirectCallback(componentName, method string) error {
