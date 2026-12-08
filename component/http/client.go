@@ -212,7 +212,7 @@ func (f *Factory) OpenRuntime(ctx context.Context, server config.Server, opts co
 	ctx, cancel := withTimeout(ctx, server.Timeout)
 	defer cancel()
 	ctx = component.WithoutValues(ctx)
-	session, err := f.connectWithStandaloneSSE(ctx, server, true, opts.Callbacks)
+	session, err := f.connectWithStandaloneSSE(ctx, server, !opts.DisableStandaloneSSE, opts.Callbacks)
 	if err != nil {
 		return nil, fmt.Errorf("component %q connect: %w", server.Name, err)
 	}

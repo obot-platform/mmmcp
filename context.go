@@ -9,6 +9,20 @@ import (
 type configContextKey struct{}
 type configIDContextKey struct{}
 type dsnContextKey struct{}
+type callerKeyContextKey struct{}
+
+// ContextWithCallerKey attaches an opaque key that identifies everything about the caller that a component
+// connection's authentication depends on. Stateless requests that carry the same key may share component
+// connections. Requests without one never do. It is a context value, never a header, so clients cannot set it.
+func ContextWithCallerKey(ctx context.Context, key string) context.Context {
+	return context.WithValue(ctx, callerKeyContextKey{}, key)
+}
+
+// CallerKeyFromContext returns the nonempty caller key attached to ctx.
+func CallerKeyFromContext(ctx context.Context) (string, bool) {
+	key, ok := ctx.Value(callerKeyContextKey{}).(string)
+	return key, ok && key != ""
+}
 
 // ContextWithConfigID identifies a configuration across stateless requests and
 // notification subscriptions. The ID must remain stable across configuration

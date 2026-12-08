@@ -69,6 +69,9 @@ type RuntimeOptions struct {
 	Callbacks        Callbacks
 	OnOpen           func()
 	OnClose          func()
+	// DisableStandaloneSSE opens no standalone server-to-client stream, for a runtime with no frontend to deliver
+	// server-initiated messages to. Command runtimes ignore it.
+	DisableStandaloneSSE bool
 }
 
 // FeatureFamily identifies a composite catalog family changed by a component.

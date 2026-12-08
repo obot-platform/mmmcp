@@ -2,6 +2,7 @@
 package mmmcp
 
 import (
+	"cmp"
 	"context"
 	"encoding/json"
 	"errors"
@@ -30,6 +31,7 @@ type Composite struct {
 	registry                  *catalog.Registry
 	factory                   component.Factory
 	pool                      *component.Pool
+	sharedPool                *component.SharedPool
 	pageSize                  int
 	handler                   http.Handler
 	requestConfigs            requestConfigRegistry
@@ -96,6 +98,7 @@ func New(ctx context.Context, cfg *config.Config, opts Options) (*Composite, err
 		registry:                  registry,
 		factory:                   factory,
 		pool:                      component.NewPool(factory),
+		sharedPool:                component.NewSharedPool(factory, cmp.Or(opts.StatelessRuntimeIdleTimeout, defaultStatelessRuntimeIdleTimeout)),
 		pageSize:                  opts.PageSize,
 		stores:                    stores,
 		defaultStore:              defaultStore,
@@ -169,7 +172,7 @@ func (c *Composite) Close() error {
 	frontendErr := c.bindings.close()
 
 	c.registry.Close()
-	return errors.Join(frontendErr, c.pool.Close(), c.factory.Close(), c.stores.Close())
+	return errors.Join(frontendErr, c.pool.Close(), c.sharedPool.Close(), c.factory.Close(), c.stores.Close())
 }
 
 func newFrontendServer(c *Composite, opts Options, implementation mcp.Implementation) *mcp.Server {
