@@ -2,6 +2,7 @@ package mmmcp
 
 import (
 	"context"
+	"errors"
 	"net/http"
 
 	"github.com/modelcontextprotocol/go-sdk/mcp"
@@ -91,6 +92,15 @@ func (c *Composite) selectFrontendImplementation(next http.Handler) http.Handler
 				logger.ErrorContext(r.Context(), "resolving frontend identity", "error", err)
 			}
 			c.captureAuthorizationError(r.Context(), nil, err)
+			// Discovery stops at the first failing component, so there is at most one.
+			if unavailable, ok := errors.AsType[*component.UnavailableError](err); ok && len(component.AuthorizationErrors(err)) == 0 {
+				if c.serverOptions.UnavailableResponse != nil {
+					c.serverOptions.UnavailableResponse(w, r, unavailable)
+					return
+				}
+				http.Error(w, unavailable.Summary(), http.StatusServiceUnavailable)
+				return
+			}
 			http.Error(w, "frontend identity unavailable", http.StatusInternalServerError)
 			return
 		}

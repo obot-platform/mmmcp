@@ -47,6 +47,10 @@ type Options struct {
 	// AuthorizationResponse converts captured upstream challenges before response headers commit.
 	AuthorizationResponse func(nethttp.ResponseWriter, *nethttp.Request, []*component.AuthorizationError)
 
+	// UnavailableResponse writes the response when discovery fails because a component was unreachable or
+	// answered with an error status. Nil writes 503 with the component's status but no upstream detail.
+	UnavailableResponse func(nethttp.ResponseWriter, *nethttp.Request, *component.UnavailableError)
+
 	// LookupEnv supplies the allow-listed baseline for command components.
 	LookupEnv func(string) (string, bool)
 
