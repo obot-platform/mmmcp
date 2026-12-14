@@ -93,9 +93,15 @@ type readCloser struct {
 // record keeps resp's status and a body excerpt, leaving the body readable for the SDK.
 func (f *responseFailure) record(resp *http.Response) {
 	f.once.Do(func() {
+		f.status = resp.StatusCode
+		// A body of unknown length may stream or never end; the SDK does not wait for transient
+		// statuses, so neither should the excerpt.
+		// shortcut: a declared-length body that stalls still blocks until the discovery timeout; add a read deadline if seen.
+		if resp.ContentLength < 0 {
+			return
+		}
 		peeked, _ := io.ReadAll(io.LimitReader(resp.Body, 513))
 		resp.Body = readCloser{Reader: io.MultiReader(bytes.NewReader(peeked), resp.Body), Closer: resp.Body}
-		f.status = resp.StatusCode
 		f.detail = component.ResponseExcerpt(peeked)
 	})
 }

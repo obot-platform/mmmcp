@@ -9,6 +9,7 @@ import (
 	"net/http/httptest"
 	"strings"
 	"testing"
+	"time"
 
 	"github.com/modelcontextprotocol/go-sdk/auth"
 	"github.com/modelcontextprotocol/go-sdk/mcp"
@@ -221,6 +222,32 @@ func TestDiscoverReportsUnavailableComponent(t *testing.T) {
 				t.Fatalf("UnavailableError = %+v", unavailable)
 			}
 		})
+	}
+}
+
+func TestDiscoverDoesNotWaitForStreamingErrorBody(t *testing.T) {
+	release := make(chan struct{})
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.WriteHeader(http.StatusServiceUnavailable)
+		_, _ = w.Write([]byte("partial"))
+		w.(http.Flusher).Flush()
+		// Never finish the chunked body until the test ends.
+		select {
+		case <-release:
+		case <-r.Context().Done():
+		}
+	}))
+	t.Cleanup(srv.Close)
+	t.Cleanup(func() { close(release) })
+
+	start := time.Now()
+	err := discover(t, srv.URL)
+	if elapsed := time.Since(start); elapsed > 2*time.Second {
+		t.Fatalf("Discover took %v, want it not to wait for the body", elapsed)
+	}
+	var unavailable *component.UnavailableError
+	if !errors.As(err, &unavailable) || unavailable.StatusCode != http.StatusServiceUnavailable || unavailable.Detail != "" {
+		t.Fatalf("error = %v, want a 503 UnavailableError without detail", err)
 	}
 }
 
