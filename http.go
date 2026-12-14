@@ -88,17 +88,22 @@ func (c *Composite) selectFrontendImplementation(next http.Handler) http.Handler
 		cfg := effectiveConfig(r.Context(), c.defaultConfig)
 		compiled, fingerprint, err := c.registry.Get(r.Context(), cfg)
 		if err != nil {
+			// Discovery stops at the first failing component, so there is at most one.
+			unavailable, isUnavailable := errors.AsType[*component.UnavailableError](err)
 			if logger := c.serverOptions.Logger; logger != nil {
-				logger.ErrorContext(r.Context(), "resolving frontend identity", "error", err)
+				attrs := []any{"error", err}
+				if isUnavailable && unavailable.Detail != "" {
+					attrs = append(attrs, "detail", unavailable.Detail)
+				}
+				logger.ErrorContext(r.Context(), "resolving frontend identity", attrs...)
 			}
 			c.captureAuthorizationError(r.Context(), nil, err)
-			// Discovery stops at the first failing component, so there is at most one.
-			if unavailable, ok := errors.AsType[*component.UnavailableError](err); ok && len(component.AuthorizationErrors(err)) == 0 {
+			if isUnavailable && len(component.AuthorizationErrors(err)) == 0 {
 				if c.serverOptions.UnavailableResponse != nil {
 					c.serverOptions.UnavailableResponse(w, r, unavailable)
 					return
 				}
-				http.Error(w, unavailable.Summary(), http.StatusServiceUnavailable)
+				http.Error(w, unavailable.Error(), http.StatusServiceUnavailable)
 				return
 			}
 			http.Error(w, "frontend identity unavailable", http.StatusInternalServerError)

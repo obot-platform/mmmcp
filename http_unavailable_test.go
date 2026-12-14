@@ -77,3 +77,21 @@ func TestFrontendKeepsAuthorizationChallenge(t *testing.T) {
 		t.Fatalf("status = %d, want %d", status, http.StatusUnauthorized)
 	}
 }
+
+// Errors reach MCP clients as JSON-RPC messages outside the 503 response, so they must not carry upstream bodies.
+func TestResolveToolCallErrorOmitsUpstreamDetail(t *testing.T) {
+	composite, err := mmmcp.New(t.Context(), &config.Config{}, mmmcp.Options{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = composite.Close() })
+	cfg := &config.Config{Servers: []config.Server{{Name: "deepwiki", URL: testHTTPServer(t, http.HandlerFunc(tunnelDown)).URL}}}
+
+	_, _, err = composite.ResolveToolCall(t.Context(), cfg, "deepwiki_tool", nil)
+	if err == nil {
+		t.Fatal("ResolveToolCall unexpectedly succeeded")
+	}
+	if strings.Contains(err.Error(), "tunnel") {
+		t.Fatalf("error = %q, want no upstream detail", err)
+	}
+}

@@ -22,17 +22,9 @@ type UnavailableError struct {
 	Detail     string
 }
 
-// Error includes the upstream detail, for logs.
+// Error omits Detail: errors reach clients as JSON-RPC messages, and upstream bodies can reveal internal
+// addresses. Hosts that trust Detail can show it through Options.UnavailableResponse.
 func (e *UnavailableError) Error() string {
-	if e.StatusCode == 0 || e.Detail == "" {
-		return e.Summary()
-	}
-	return e.Summary() + ": " + e.Detail
-}
-
-// Summary describes the failure without upstream detail, which can reveal
-// internal addresses or other content frontend clients should not see.
-func (e *UnavailableError) Summary() string {
 	if e.StatusCode == 0 {
 		return fmt.Sprintf("component %q unavailable: connection failed", e.Component)
 	}

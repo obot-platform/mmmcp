@@ -12,9 +12,9 @@ func TestUnavailableErrorMessage(t *testing.T) {
 		want string
 	}{
 		{
-			name: "status and detail",
+			name: "detail is never included",
 			err:  &UnavailableError{Component: "deepwiki", StatusCode: 503, Detail: `tunnel "dev" is not connected`},
-			want: `component "deepwiki" unavailable: 503 Service Unavailable: tunnel "dev" is not connected`,
+			want: `component "deepwiki" unavailable: 503 Service Unavailable`,
 		},
 		{
 			name: "status only",
@@ -33,16 +33,6 @@ func TestUnavailableErrorMessage(t *testing.T) {
 				t.Errorf("Error() = %q, want %q", got, tt.want)
 			}
 		})
-	}
-}
-
-func TestUnavailableErrorSummaryOmitsDetail(t *testing.T) {
-	err := &UnavailableError{Component: "deepwiki", StatusCode: 503, Detail: "internal"}
-	if got, want := err.Summary(), `component "deepwiki" unavailable: 503 Service Unavailable`; got != want {
-		t.Errorf("Summary() = %q, want %q", got, want)
-	}
-	if got, want := (&UnavailableError{Component: "x"}).Summary(), `component "x" unavailable: connection failed`; got != want {
-		t.Errorf("Summary() = %q, want %q", got, want)
 	}
 }
 
