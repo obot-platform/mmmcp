@@ -22,6 +22,11 @@ func TestUnavailableErrorMessage(t *testing.T) {
 			want: `component "x" unavailable: 502 Bad Gateway`,
 		},
 		{
+			name: "nonstandard status",
+			err:  &UnavailableError{Component: "x", StatusCode: 530},
+			want: `component "x" unavailable: status code 530`,
+		},
+		{
 			name: "no response",
 			err:  &UnavailableError{Component: "x"},
 			want: `component "x" unavailable: connection failed`,

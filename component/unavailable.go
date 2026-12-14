@@ -28,7 +28,10 @@ func (e *UnavailableError) Error() string {
 	if e.StatusCode == 0 {
 		return fmt.Sprintf("component %q unavailable: connection failed", e.Component)
 	}
-	return fmt.Sprintf("component %q unavailable: %d %s", e.Component, e.StatusCode, http.StatusText(e.StatusCode))
+	if text := http.StatusText(e.StatusCode); text != "" {
+		return fmt.Sprintf("component %q unavailable: %d %s", e.Component, e.StatusCode, text)
+	}
+	return fmt.Sprintf("component %q unavailable: status code %d", e.Component, e.StatusCode)
 }
 
 // ResponseExcerpt returns body as a single trimmed line of at most 512 bytes.
