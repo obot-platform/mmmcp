@@ -97,3 +97,44 @@ func TestPoolSessionEndCancelsOpen(t *testing.T) {
 		}
 	})
 }
+
+// Closing cancels every open in progress at once, rather than each one after the previous has
+// finished unwinding.
+func TestPoolCloseCancelsAllOpensTogether(t *testing.T) {
+	for name, closePool := range map[string]func(*Pool, *mcp.ServerSession){
+		"session end": func(pool *Pool, frontend *mcp.ServerSession) { pool.closeSession(frontend) },
+		"pool close":  func(pool *Pool, _ *mcp.ServerSession) { _ = pool.Close() },
+	} {
+		t.Run(name, func(t *testing.T) {
+			synctest.Test(t, func(t *testing.T) {
+				pool := NewPool(openFunc(func(ctx context.Context) (Runtime, error) {
+					<-ctx.Done()
+					time.Sleep(time.Second) // unwinding after the cancellation
+					return nil, ctx.Err()
+				}))
+				frontend := &mcp.ServerSession{}
+				pool.watched[frontend] = struct{}{}
+				names := []string{"a", "b", "c"}
+				result := make(chan error, len(names))
+				for _, name := range names {
+					go func() {
+						_, _, err := pool.Acquire(t.Context(), frontend, "f", config.Server{Name: name}, RuntimeOptions{})
+						result <- err
+					}()
+				}
+				synctest.Wait()
+
+				started := time.Now()
+				closePool(pool, frontend)
+				if waited := time.Since(started); waited != time.Second {
+					t.Fatalf("closing waited %s for the opens, want 1s", waited)
+				}
+				for range names {
+					if err := <-result; !errors.Is(err, context.Canceled) {
+						t.Fatalf("Acquire returned %v", err)
+					}
+				}
+			})
+		})
+	}
+}

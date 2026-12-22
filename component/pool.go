@@ -201,6 +201,7 @@ func (p *Pool) closeSession(frontend *mcp.ServerSession) {
 	}
 	p.mu.Unlock()
 
+	cancelOpens(entries)
 	for _, entry := range entries {
 		p.recordCleanupErr(p.closeEntry(entry))
 	}
@@ -217,11 +218,19 @@ func (e *poolEntry) ended() bool {
 	}
 }
 
-// closeEntry closes an entry already removed from p.entries.
-func (p *Pool) closeEntry(entry *poolEntry) error {
-	if entry.cancel != nil {
-		entry.cancel()
+// cancelOpens ends every open still in progress, so that closing the entries
+// one by one does not leave the later opens running meanwhile.
+func cancelOpens(entries []*poolEntry) {
+	for _, entry := range entries {
+		if entry.cancel != nil {
+			entry.cancel()
+		}
 	}
+}
+
+// closeEntry closes an entry already removed from p.entries, whose open has
+// finished or been cancelled.
+func (p *Pool) closeEntry(entry *poolEntry) error {
 	<-entry.ready
 	var err error
 	if entry.runtime != nil {
@@ -262,6 +271,7 @@ func (p *Pool) Close() error {
 		delete(p.entries, key)
 	}
 	p.mu.Unlock()
+	cancelOpens(entries)
 	var result error
 	for _, entry := range entries {
 		result = errors.Join(result, p.closeEntry(entry))
