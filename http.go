@@ -103,9 +103,9 @@ func (c *Composite) selectFrontendImplementation(next http.Handler) http.Handler
 	})
 }
 
-func frontendImplementationFromContext(ctx context.Context) mcp.Implementation {
-	if implementation, ok := ctx.Value(frontendImplementationContextKey{}).(mcp.Implementation); ok {
+func frontendImplementationFromContext(ctx context.Context) frontendIdentity {
+	if implementation, ok := ctx.Value(frontendImplementationContextKey{}).(frontendIdentity); ok {
 		return implementation
 	}
-	return mcp.Implementation{Name: implementationName, Version: implementationVersion}
+	return frontendIdentity{implementation: mcp.Implementation{Name: implementationName, Version: implementationVersion}}
 }

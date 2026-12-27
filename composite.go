@@ -58,6 +58,11 @@ type Composite struct {
 	closed                    atomic.Bool
 }
 
+type frontendIdentity struct {
+	implementation mcp.Implementation
+	instructions   string
+}
+
 type clientInfoProvider interface {
 	ClientInfo() *mcp.Implementation
 }
@@ -180,9 +185,10 @@ func (c *Composite) Close() error {
 	return errors.Join(frontendErr, c.pool.Close(), c.sharedPool.Close(), c.factory.Close(), c.stores.Close())
 }
 
-func newFrontendServer(c *Composite, opts Options, implementation mcp.Implementation) *mcp.Server {
-	server := mcp.NewServer(&implementation, &mcp.ServerOptions{
-		Logger: opts.Logger,
+func newFrontendServer(c *Composite, opts Options, identity frontendIdentity) *mcp.Server {
+	server := mcp.NewServer(&identity.implementation, &mcp.ServerOptions{
+		Instructions: identity.instructions,
+		Logger:       opts.Logger,
 		Capabilities: &mcp.ServerCapabilities{
 			Tools:     &mcp.ToolCapabilities{ListChanged: true},
 			Prompts:   &mcp.PromptCapabilities{ListChanged: true},
@@ -210,20 +216,16 @@ func (c *Composite) forwardClientInfoMiddleware() mcp.Middleware {
 	}
 }
 
-func frontendImplementation(cfg *config.Config, discovered *catalog.Catalog) mcp.Implementation {
+func frontendImplementation(cfg *config.Config, discovered *catalog.Catalog) frontendIdentity {
 	implementation := mcp.Implementation{Name: implementationName, Version: implementationVersion}
 	if len(cfg.Servers) == 1 {
 		if serverInfo := discovered.ServerInfo(); serverInfo != nil {
 			implementation.Name = serverInfo.Name
 			implementation.Version = serverInfo.Version
 		}
-		return implementation
+	} else {
+		implementation.Name = cmp.Or(cfg.Name, implementation.Name)
+		implementation.Version = cmp.Or(cfg.Version, implementation.Version)
 	}
-	if cfg.Name != "" {
-		implementation.Name = cfg.Name
-	}
-	if cfg.Version != "" {
-		implementation.Version = cfg.Version
-	}
-	return implementation
+	return frontendIdentity{implementation: implementation, instructions: discovered.Instructions()}
 }

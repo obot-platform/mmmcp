@@ -71,6 +71,7 @@ func (f *Factory) Discover(ctx context.Context, server config.Server) (*componen
 	var capabilities *mcp.ServerCapabilities
 	if initialized := runtime.session.InitializeResult(); initialized != nil {
 		features.ProtocolVersion = initialized.ProtocolVersion
+		features.Instructions = initialized.Instructions
 		capabilities = initialized.Capabilities
 		if initialized.ServerInfo != nil {
 			features.ServerInfo = &mcp.Implementation{
