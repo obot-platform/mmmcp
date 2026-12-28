@@ -3,9 +3,16 @@ package component
 import (
 	"context"
 	"fmt"
+	"maps"
 
 	"github.com/modelcontextprotocol/go-sdk/jsonrpc"
 	"github.com/modelcontextprotocol/go-sdk/mcp"
+)
+
+const (
+	// modernProtocolVersion is the first protocol version whose requests carry
+	// client capabilities in _meta.
+	modernProtocolVersion = "2026-07-28"
 )
 
 // NewClient creates a downstream client whose callbacks are bound to one
@@ -69,6 +76,7 @@ func NewClient(implementation *mcp.Implementation, callbacks Callbacks) *mcp.Cli
 	}
 
 	client := mcp.NewClient(implementation, options)
+	client.AddSendingMiddleware(withoutLegacyRelayedCapabilities)
 	client.AddReceivingMiddleware(func(next mcp.MethodHandler) mcp.MethodHandler {
 		return func(ctx context.Context, method string, req mcp.Request) (mcp.Result, error) {
 			if callbacks.Frontend == nil {
@@ -88,6 +96,28 @@ func NewClient(implementation *mcp.Implementation, callbacks Callbacks) *mcp.Cli
 		}
 	})
 	return client
+}
+
+// withoutLegacyRelayedCapabilities removes the frontend capabilities that
+// DownstreamMeta relays from requests to a component that negotiated an older
+// protocol. Such a component would read them as its own client's and send
+// requests directly that a stateless frontend cannot answer; on those
+// protocols the client declares its capabilities once, at initialization.
+func withoutLegacyRelayedCapabilities(next mcp.MethodHandler) mcp.MethodHandler {
+	return func(ctx context.Context, method string, req mcp.Request) (mcp.Result, error) {
+		session, ok := req.GetSession().(*mcp.ClientSession)
+		if !ok || session.InitializeResult() == nil || session.InitializeResult().ProtocolVersion >= modernProtocolVersion {
+			return next(ctx, method, req)
+		}
+		if params := req.GetParams(); params != nil {
+			if meta := params.GetMeta(); meta[mcp.MetaKeyClientCapabilities] != nil {
+				meta = maps.Clone(meta)
+				delete(meta, mcp.MetaKeyClientCapabilities)
+				params.SetMeta(meta)
+			}
+		}
+		return next(ctx, method, req)
+	}
 }
 
 // frontendCapabilities returns the client capabilities the frontend declared
