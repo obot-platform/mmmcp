@@ -61,14 +61,14 @@ func NewClient(implementation *mcp.Implementation, callbacks Callbacks) *mcp.Cli
 			Roots:       frontend.Roots,    //nolint:staticcheck // Required to proxy roots for legacy MCP versions.
 			RootsV2:     frontend.RootsV2,  //nolint:staticcheck // Required to proxy roots for legacy MCP versions.
 			Sampling:    frontend.Sampling, //nolint:staticcheck // Required to proxy sampling for legacy MCP versions.
-			Elicitation: frontend.Elicitation,
+			Elicitation: formElicitation(frontend.Elicitation),
 		}
 		if frontend.Sampling != nil { //nolint:staticcheck // Required to proxy sampling for legacy MCP versions.
 			options.CreateMessageWithToolsHandler = func(ctx context.Context, req *mcp.CreateMessageWithToolsRequest) (*mcp.CreateMessageWithToolsResult, error) { //nolint:staticcheck // Required to proxy sampling for legacy MCP versions.
 				return callbacks.Frontend.CreateMessageWithTools(ctx, req.Params) //nolint:staticcheck // Required to proxy sampling for legacy MCP versions.
 			}
 		}
-		if frontend.Elicitation != nil {
+		if options.Capabilities.Elicitation != nil {
 			options.ElicitationHandler = func(ctx context.Context, req *mcp.ElicitRequest) (*mcp.ElicitResult, error) {
 				return callbacks.Frontend.Elicit(ctx, req.Params)
 			}
@@ -117,6 +117,23 @@ func withoutLegacyRelayedCapabilities(next mcp.MethodHandler) mcp.MethodHandler 
 			}
 		}
 		return next(ctx, method, req)
+	}
+}
+
+// formElicitation returns the form-mode part of a frontend's elicitation
+// capability. URL mode is withheld: go-sdk cannot send the frontend the
+// notifications/elicitation/complete that ends a component's URL flow. An
+// empty capability means form mode, as it did before modes existed.
+func formElicitation(frontend *mcp.ElicitationCapabilities) *mcp.ElicitationCapabilities {
+	switch {
+	case frontend == nil:
+		return nil
+	case frontend.Form != nil:
+		return &mcp.ElicitationCapabilities{Form: frontend.Form}
+	case frontend.URL == nil:
+		return &mcp.ElicitationCapabilities{Form: &mcp.FormElicitationCapabilities{}}
+	default:
+		return nil
 	}
 }
 

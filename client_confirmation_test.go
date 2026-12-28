@@ -223,6 +223,80 @@ func TestCompositeDoesNotRelayCapabilitiesToLegacyComponent(t *testing.T) {
 	}
 }
 
+// A stateful frontend's elicitation modes reach components as form mode
+// only: the composite cannot relay the notifications/elicitation/complete
+// that ends a URL flow.
+func TestCompositeAdvertisesOnlyFormElicitationForStatefulFrontend(t *testing.T) {
+	tests := []struct {
+		name        string
+		elicitation *mcp.ElicitationCapabilities
+		want        string
+	}{
+		{
+			name:        "form and url",
+			elicitation: &mcp.ElicitationCapabilities{Form: &mcp.FormElicitationCapabilities{}, URL: &mcp.URLElicitationCapabilities{}},
+			want:        "form",
+		},
+		{
+			name:        "empty capability means form",
+			elicitation: &mcp.ElicitationCapabilities{},
+			want:        "form",
+		},
+		{
+			name:        "url only",
+			elicitation: &mcp.ElicitationCapabilities{URL: &mcp.URLElicitationCapabilities{}},
+			want:        "none",
+		},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			fixture := testserver.New(t, testserver.Options{Tools: []testserver.Tool{{
+				Definition: &mcp.Tool{Name: "modes", InputSchema: map[string]any{"type": "object"}},
+				Handler: func(_ context.Context, req *mcp.CallToolRequest) (*mcp.CallToolResult, error) {
+					caps := req.ClientCapabilities()
+					if caps == nil || caps.Elicitation == nil {
+						return textResult("none"), nil
+					}
+					text := ""
+					if caps.Elicitation.Form != nil {
+						text += "form"
+					}
+					if caps.Elicitation.URL != nil {
+						text += "+url"
+					}
+					return textResult(text), nil
+				},
+			}}})
+			composite, err := mmmcp.New(t.Context(), &config.Config{Servers: []config.Server{{Name: "fixture", URL: fixture.URL}}}, mmmcp.Options{})
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer composite.Close()
+			frontend := httptest.NewServer(composite.HTTPHandler())
+			defer frontend.Close()
+			client := mcp.NewClient(&mcp.Implementation{Name: "modes-test", Version: "test"}, &mcp.ClientOptions{
+				Capabilities: &mcp.ClientCapabilities{Elicitation: tt.elicitation},
+				ElicitationHandler: func(context.Context, *mcp.ElicitRequest) (*mcp.ElicitResult, error) {
+					return &mcp.ElicitResult{Action: "decline"}, nil
+				},
+			})
+			session, err := client.Connect(t.Context(), &mcp.StreamableClientTransport{Endpoint: frontend.URL, HTTPClient: frontend.Client()}, &mcp.ClientSessionOptions{ProtocolVersion: "2025-11-25"})
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer session.Close()
+
+			result, err := session.CallTool(t.Context(), &mcp.CallToolParams{Name: "modes"})
+			if err != nil {
+				t.Fatal(err)
+			}
+			if got := result.Content[0].(*mcp.TextContent).Text; got != tt.want {
+				t.Fatalf("component saw elicitation modes %q, want %q", got, tt.want)
+			}
+		})
+	}
+}
+
 func textResult(text string) *mcp.CallToolResult {
 	return &mcp.CallToolResult{Content: []mcp.Content{&mcp.TextContent{Text: text}}}
 }
