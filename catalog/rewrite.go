@@ -108,6 +108,8 @@ func (c *Catalog) toCompositeURI(prefix, original string) string {
 			}
 		}
 	}
+	// shortcut: scoped tool/prompt catalogs can't tell a declared http(s) resource from an
+	// external link, so its link comes back bare; upgrade by routing bare external URIs if a server needs it.
 	if prefix == "" || isExternalURI(original) {
 		return original
 	}
