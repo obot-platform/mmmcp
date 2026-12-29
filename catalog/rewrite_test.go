@@ -45,3 +45,47 @@ func TestRewriteClonesTypedResourceFieldsWithoutTraversingStructuredJSON(t *test
 		t.Fatalf("read rewrite = %+v, original = %+v", readRewritten, readOriginal)
 	}
 }
+
+func TestRewritePreservesExternalResourceLinksWhileRewritingRegisteredResources(t *testing.T) {
+	compiled, err := catalog.Compile(t.Context(), &config.Config{Servers: []config.Server{
+		{Name: "media", URL: "https://media.invalid"},
+		{Name: "other", URL: "https://other.invalid"},
+	}}, featureDiscoverer{features: map[string]*component.Features{
+		"media": {
+			Resources: []*mcp.Resource{
+				{URI: "https://mcp.internal/registered", Name: "registered"},
+				{URI: "skill://media/SKILL.md", Name: "skill"},
+			},
+		},
+		"other": {},
+	}})
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	result := compiled.RewriteCallToolResult("media", &mcp.CallToolResult{
+		Content: []mcp.Content{
+			&mcp.ResourceLink{URI: "https://cdn.example.invalid/image.png", Name: "external-https"},
+			&mcp.ResourceLink{URI: "http://cdn.example.invalid/preview.jpg", Name: "external-http"},
+			&mcp.ResourceLink{URI: "data:image/png;base64,AAAA", Name: "external-data"},
+			&mcp.ResourceLink{URI: "https://mcp.internal/registered", Name: "registered"},
+			&mcp.ResourceLink{URI: "skill://media/SKILL.md", Name: "skill"},
+			&mcp.ResourceLink{URI: "skill://media/dynamic.md", Name: "dynamic-skill"},
+		},
+	})
+
+	wants := []string{
+		"https://cdn.example.invalid/image.png",
+		"http://cdn.example.invalid/preview.jpg",
+		"data:image/png;base64,AAAA",
+		"mmmcp+media:https://mcp.internal/registered",
+		"skill://media/media/SKILL.md",
+		"skill://media/media/dynamic.md",
+	}
+	for i, want := range wants {
+		got := result.Content[i].(*mcp.ResourceLink).URI
+		if got != want {
+			t.Fatalf("content[%d].URI = %q, want %q", i, got, want)
+		}
+	}
+}

@@ -1,7 +1,11 @@
 package catalog
 
 import (
+	"net/url"
+	"strings"
+
 	"github.com/modelcontextprotocol/go-sdk/mcp"
+	"github.com/obot-platform/mmmcp/namespace"
 )
 
 // RewriteCallToolResult clones a tool result and rewrites supported resource identities.
@@ -106,11 +110,27 @@ func (c *Catalog) toCompositeURI(prefix, original string) string {
 			}
 		}
 	}
-	if prefix == "" {
+	if prefix == "" || isExternalURI(original) {
 		return original
+	}
+	if composite, err := namespace.Resource(prefix, original); err == nil {
+		return composite
 	}
 
 	return "mmmcp+" + prefix + ":" + original
+}
+
+func isExternalURI(raw string) bool {
+	parsed, err := url.Parse(raw)
+	if err != nil {
+		return false
+	}
+	switch strings.ToLower(parsed.Scheme) {
+	case "http", "https", "data":
+		return true
+	default:
+		return false
+	}
 }
 
 // CompositeURI maps a component resource URI into its exposed identity.

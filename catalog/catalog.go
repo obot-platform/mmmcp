@@ -74,7 +74,8 @@ func (c *Catalog) RoutePrompt(name string) (PromptRoute, bool) {
 	return route, ok
 }
 
-// RouteResource resolves an exposed resource URI, including template expansions.
+// RouteResource resolves an exposed resource URI, including template expansions
+// and unambiguous original component URIs.
 func (c *Catalog) RouteResource(uri string) (ResourceRoute, bool) {
 	if route, ok := c.resourceRoutes[uri]; ok {
 		return route, true
@@ -83,6 +84,35 @@ func (c *Catalog) RouteResource(uri string) (ResourceRoute, bool) {
 		if original, ok := route.toOriginal(uri); ok {
 			return ResourceRoute{Component: route.Component, Prefix: route.Prefix, OriginalURI: original}, true
 		}
+	}
+	var (
+		matched ResourceRoute
+		count   int
+	)
+	for _, route := range c.resourceRoutes {
+		if route.OriginalURI == uri {
+			matched = route
+			count++
+		}
+	}
+	if count == 1 {
+		return matched, true
+	}
+	if count > 1 {
+		return ResourceRoute{}, false
+	}
+	var (
+		matchedTemplate ResourceTemplateRoute
+		templateCount   int
+	)
+	for _, route := range c.templateRoutes {
+		if route.original.Match(uri) != nil {
+			matchedTemplate = route
+			templateCount++
+		}
+	}
+	if templateCount == 1 {
+		return ResourceRoute{Component: matchedTemplate.Component, Prefix: matchedTemplate.Prefix, OriginalURI: uri}, true
 	}
 	return ResourceRoute{}, false
 }
