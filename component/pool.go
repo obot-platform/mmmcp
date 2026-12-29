@@ -35,7 +35,9 @@ type poolEntry struct {
 	err     error
 	refs    int
 	onClose func()
-	// cancel ends an open in progress. It has no effect once ready is closed.
+	// cancel ends an open in progress. It is nil once ready is closed, so that
+	// the entry does not retain the opening request's context, and is guarded
+	// by Pool.mu.
 	cancel context.CancelFunc
 }
 
@@ -115,6 +117,7 @@ func (p *Pool) Acquire(ctx context.Context, frontend *mcp.ServerSession, fingerp
 		p.mu.Lock()
 		entry.runtime, entry.err = runtime, err
 		close(entry.ready)
+		entry.cancel = nil
 		if err != nil && p.entries[key] == entry {
 			delete(p.entries, key)
 		}
@@ -199,9 +202,9 @@ func (p *Pool) closeSession(frontend *mcp.ServerSession) {
 		entries = append(entries, entry)
 		delete(p.entries, key)
 	}
+	cancelOpens(entries)
 	p.mu.Unlock()
 
-	cancelOpens(entries)
 	for _, entry := range entries {
 		p.recordCleanupErr(p.closeEntry(entry))
 	}
@@ -219,7 +222,8 @@ func (e *poolEntry) ended() bool {
 }
 
 // cancelOpens ends every open still in progress, so that closing the entries
-// one by one does not leave the later opens running meanwhile.
+// one by one does not leave the later opens running meanwhile. The caller holds
+// Pool.mu.
 func cancelOpens(entries []*poolEntry) {
 	for _, entry := range entries {
 		if entry.cancel != nil {
@@ -270,8 +274,8 @@ func (p *Pool) Close() error {
 		entries = append(entries, entry)
 		delete(p.entries, key)
 	}
-	p.mu.Unlock()
 	cancelOpens(entries)
+	p.mu.Unlock()
 	var result error
 	for _, entry := range entries {
 		result = errors.Join(result, p.closeEntry(entry))

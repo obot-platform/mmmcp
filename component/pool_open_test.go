@@ -11,13 +11,14 @@ import (
 	"github.com/obot-platform/mmmcp/config"
 )
 
-type openFunc func(context.Context) (Runtime, error)
+type (
+	openFunc        func(context.Context) (Runtime, error)
+	closableRuntime struct{ Runtime }
+)
 
 func (f openFunc) OpenRuntime(ctx context.Context, _ config.Server, _ RuntimeOptions) (Runtime, error) {
 	return f(ctx)
 }
-
-type closableRuntime struct{ Runtime }
 
 func (closableRuntime) Close() error { return nil }
 
@@ -137,4 +138,28 @@ func TestPoolCloseCancelsAllOpensTogether(t *testing.T) {
 			})
 		})
 	}
+}
+
+// A pooled runtime outlives the request that opened it, so it must not keep that request's
+// context, which carries its headers and arguments.
+func TestPoolDropsOpenContext(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		var opens int
+		pool, frontend := slowPool(&opens)
+		_, release, err := pool.Acquire(t.Context(), frontend, "f", config.Server{Name: "slow"}, RuntimeOptions{})
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer release()
+		pool.mu.Lock()
+		defer pool.mu.Unlock()
+		if len(pool.entries) != 1 {
+			t.Fatalf("entries = %d, want 1", len(pool.entries))
+		}
+		for _, entry := range pool.entries {
+			if entry.cancel != nil {
+				t.Fatal("the entry still holds the context of the request that opened it")
+			}
+		}
+	})
 }
