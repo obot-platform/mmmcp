@@ -1,6 +1,8 @@
 package catalog
 
 import (
+	"strings"
+
 	"github.com/modelcontextprotocol/go-sdk/mcp"
 )
 
@@ -106,11 +108,20 @@ func (c *Catalog) toCompositeURI(prefix, original string) string {
 			}
 		}
 	}
-	if prefix == "" {
+	// shortcut: scoped tool/prompt catalogs can't tell a declared http(s) resource from an
+	// external link, so its link comes back bare; upgrade by routing bare external URIs if a server needs it.
+	if prefix == "" || isExternalURI(original) {
 		return original
 	}
 
 	return "mmmcp+" + prefix + ":" + original
+}
+
+// isExternalURI reports URIs a client fetches itself; namespacing an
+// undeclared one would make it unusable without making it routable.
+func isExternalURI(uri string) bool {
+	scheme, _, ok := strings.Cut(uri, ":")
+	return ok && (strings.EqualFold(scheme, "http") || strings.EqualFold(scheme, "https") || strings.EqualFold(scheme, "data"))
 }
 
 // CompositeURI maps a component resource URI into its exposed identity.

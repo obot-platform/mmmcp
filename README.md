@@ -69,7 +69,9 @@ sanitized deterministically when namespacing is required.
 Overrides identify the original component-local feature, apply before the
 namespace, and default to enabled. Only an explicit `enabled: false` hides a
 feature. Supported MCP resource URI fields are rewritten on routed results;
-arbitrary tool JSON is not inspected.
+arbitrary tool JSON is not inspected. `http`, `https`, and `data` URIs that
+match no declared resource or template are left unchanged so clients can fetch
+them directly.
 
 When a server has tool overrides, only tools with enabled overrides can be listed
 or called. Without overrides, all discovered tools are available. Set the server's

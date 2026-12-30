@@ -45,3 +45,40 @@ func TestRewriteClonesTypedResourceFieldsWithoutTraversingStructuredJSON(t *test
 		t.Fatalf("read rewrite = %+v, original = %+v", readRewritten, readOriginal)
 	}
 }
+
+func TestRewritePreservesExternalLinksButNamespacesComponentResources(t *testing.T) {
+	compiled, err := catalog.Compile(t.Context(), &config.Config{Servers: []config.Server{
+		{Name: "media", URL: "https://media.invalid"},
+		{Name: "other", URL: "https://other.invalid"},
+	}}, featureDiscoverer{features: map[string]*component.Features{
+		"media": {
+			Resources:         []*mcp.Resource{{URI: "https://mcp.internal/registered", Name: "registered"}},
+			ResourceTemplates: []*mcp.ResourceTemplate{{URITemplate: "https://mcp.internal/items/{id}", Name: "items"}},
+		},
+		"other": {},
+	}})
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	for original, want := range map[string]string{
+		"https://cdn.example.invalid/image.png": "https://cdn.example.invalid/image.png",
+		"HTTP://cdn.example.invalid/a.jpg":      "HTTP://cdn.example.invalid/a.jpg",
+		"data:image/png;base64,AAAA":            "data:image/png;base64,AAAA",
+		"https://cdn.example.invalid/%zz":       "https://cdn.example.invalid/%zz",
+		"https://mcp.internal/registered":       "mmmcp+media:https://mcp.internal/registered",
+		"https://mcp.internal/items/42":         "mmmcp+media:https://mcp.internal/items/42",
+		"file:///dynamic.txt":                   "mmmcp+media:file:///dynamic.txt",
+	} {
+		result := compiled.RewriteCallToolResult("media", &mcp.CallToolResult{Content: []mcp.Content{
+			&mcp.ResourceLink{URI: original, Name: "link"},
+			&mcp.EmbeddedResource{Resource: &mcp.ResourceContents{URI: original, Text: "data"}},
+		}})
+		if got := result.Content[0].(*mcp.ResourceLink).URI; got != want {
+			t.Errorf("link %q = %q, want %q", original, got, want)
+		}
+		if got := result.Content[1].(*mcp.EmbeddedResource).Resource.URI; got != want {
+			t.Errorf("embedded %q = %q, want %q", original, got, want)
+		}
+	}
+}

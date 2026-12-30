@@ -54,6 +54,12 @@ func TestScopedDiscoveryPreservesResourceIdentities(t *testing.T) {
 						}
 					}
 				}
+
+				// Undeclared external links pass through unchanged instead of becoming unroutable prefixed URIs.
+				external := &mcp.ResourceLink{URI: "https://cdn.example.invalid/image.png"}
+				if got := scoped.RewriteCallToolResult(prefix, &mcp.CallToolResult{Content: []mcp.Content{external}}).Content[0].(*mcp.ResourceLink).URI; got != external.URI {
+					t.Fatalf("external link = %q, want %q", got, external.URI)
+				}
 			})
 		}
 	}
