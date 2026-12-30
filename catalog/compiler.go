@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"strings"
 	"sync"
 	"time"
 
@@ -90,9 +91,19 @@ func compile(ctx context.Context, cfg *config.Config, discoverer component.Disco
 		return newCatalog(pendingCatalog)
 	}
 	result.discovered = make([]*component.Features, len(discovered))
-	for i := range discovered {
-		result.discovered[i] = discovered[i].features
+	var sections []string
+	for i, item := range discovered {
+		result.discovered[i] = item.features
+		text := item.features.Instructions
+		if text == "" {
+			continue
+		}
+		if len(discovered) > 1 {
+			text = "## " + cfg.Servers[i].Name + "\n" + text
+		}
+		sections = append(sections, text)
 	}
+	result.instructions = strings.Join(sections, "\n\n")
 	compiled, err := newCatalog(result)
 	if err != nil || !cfg.ToolSearch {
 		return compiled, err

@@ -20,6 +20,7 @@ type Catalog struct {
 
 	id                string
 	serverInfo        *mcp.Implementation
+	instructions      string
 	tools             []*mcp.Tool
 	visibleTools      []*mcp.Tool
 	toolSearch        bool
@@ -44,6 +45,9 @@ func (c *Catalog) ServerInfo() *mcp.Implementation {
 	}
 	return &mcp.Implementation{Name: c.serverInfo.Name, Version: c.serverInfo.Version}
 }
+
+// Instructions returns the component instructions for the frontend.
+func (c *Catalog) Instructions() string { return c.instructions }
 
 // Tools returns a copy of the sorted tool slice.
 func (c *Catalog) Tools() []*mcp.Tool { return slices.Clone(c.tools) }

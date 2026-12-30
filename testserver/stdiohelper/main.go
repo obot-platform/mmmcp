@@ -16,7 +16,9 @@ type info struct {
 }
 
 func main() {
-	server := mcp.NewServer(&mcp.Implementation{Name: "stdio-helper", Version: "1.0.0"}, nil)
+	server := mcp.NewServer(&mcp.Implementation{Name: "stdio-helper", Version: "1.0.0"}, &mcp.ServerOptions{
+		Instructions: os.Getenv("MMMCP_INSTRUCTIONS"),
+	})
 	server.AddTool(&mcp.Tool{Name: "info", InputSchema: map[string]any{"type": "object"}}, func(_ context.Context, req *mcp.CallToolRequest) (*mcp.CallToolResult, error) {
 		env := make(map[string]string)
 		for _, entry := range os.Environ() {

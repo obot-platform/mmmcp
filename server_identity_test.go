@@ -3,6 +3,7 @@ package mmmcp_test
 import (
 	"net/http"
 	"net/http/httptest"
+	"sync/atomic"
 	"testing"
 
 	"github.com/modelcontextprotocol/go-sdk/mcp"
@@ -110,4 +111,76 @@ func frontendServerInfo(t *testing.T, cfg *config.Config, selected ...*config.Co
 		t.Fatal("frontend returned no server info")
 	}
 	return initialized.ServerInfo
+}
+
+func TestFrontendInstructions(t *testing.T) {
+	const original = "  Read first.\nThen continue.\n"
+	var instructions atomic.Value
+	instructions.Store(original)
+	upstream := httptest.NewServer(mcp.NewStreamableHTTPHandler(func(*http.Request) *mcp.Server {
+		return mcp.NewServer(&mcp.Implementation{Name: "fixture", Version: "1"}, &mcp.ServerOptions{
+			Instructions: instructions.Load().(string),
+		})
+	}, &mcp.StreamableHTTPOptions{Stateless: true, JSONResponse: true}))
+	t.Cleanup(upstream.Close)
+	remote := config.Server{Name: "remote", URL: upstream.URL}
+	local := stdioServerConfig(map[string]string{"MMMCP_INSTRUCTIONS": "Local instructions."})
+	empty := config.Server{Name: "empty", URL: testserver.New(t, testserver.Options{}).URL}
+
+	for _, test := range []struct {
+		name    string
+		servers []config.Server
+		want    string
+	}{
+		{"http", []config.Server{remote}, original},
+		{"stdio", []config.Server{local}, "Local instructions."},
+		{"configured order", []config.Server{remote, empty, local}, "## remote\n" + original + "\n\n## fixture\nLocal instructions."},
+		{"one section", []config.Server{empty, local}, "## fixture\nLocal instructions."},
+		{"omitted", []config.Server{empty}, ""},
+	} {
+		t.Run(test.name, func(t *testing.T) {
+			_, frontend := instructionsFrontend(t, test.servers)
+			checkInstructions(t, frontend, test.want)
+		})
+	}
+
+	t.Run("refresh", func(t *testing.T) {
+		composite, frontend := instructionsFrontend(t, []config.Server{remote})
+		checkInstructions(t, frontend, original)
+		instructions.Store("Updated instructions.")
+		if err := composite.Refresh(t.Context()); err != nil {
+			t.Fatal(err)
+		}
+		checkInstructions(t, frontend, "Updated instructions.")
+	})
+}
+
+func instructionsFrontend(t *testing.T, servers []config.Server) (*mmmcp.Composite, *httptest.Server) {
+	t.Helper()
+	composite, err := mmmcp.New(t.Context(), &config.Config{Servers: servers}, mmmcp.Options{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = composite.Close() })
+	frontend := httptest.NewServer(composite.HTTPHandler())
+	t.Cleanup(frontend.Close)
+	return composite, frontend
+}
+
+func checkInstructions(t *testing.T, frontend *httptest.Server, want string) {
+	t.Helper()
+	params := map[string]any{
+		"protocolVersion": "2025-11-25",
+		"capabilities":    map[string]any{},
+		"clientInfo":      map[string]any{"name": "instructions-test", "version": "1"},
+	}
+	result := rawOperationCall(t, frontend, "initialize", params, nil, "2025-11-25", "")
+	if raw, ok := result["instructions"]; ok != (want != "") || ok && rawString(t, raw) != want {
+		t.Errorf("initialize instructions = %s, want %q", raw, want)
+	}
+	session := connectCurrent(t, frontend)
+	t.Cleanup(func() { _ = session.Close() })
+	if got := session.InitializeResult().Instructions; got != want {
+		t.Errorf("discovery instructions = %q, want %q", got, want)
+	}
 }

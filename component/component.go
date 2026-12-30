@@ -37,6 +37,7 @@ type Features struct {
 	// ProtocolVersion is the version negotiated for this discovery connection.
 	ProtocolVersion   string
 	ServerInfo        *mcp.Implementation
+	Instructions      string
 	Tools             []*mcp.Tool
 	Prompts           []*mcp.Prompt
 	Resources         []*mcp.Resource
