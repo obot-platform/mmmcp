@@ -2,15 +2,19 @@
 package http
 
 import (
+	"bytes"
 	"context"
 	"encoding/base64"
 	"encoding/json"
 	"errors"
 	"fmt"
+	"io"
 	"math"
 	"net/http"
+	"net/url"
 	"strconv"
 	"strings"
+	"sync"
 	"sync/atomic"
 	"time"
 
@@ -71,6 +75,37 @@ type callAttempt struct {
 
 type callAttemptKey struct{}
 
+// responseFailure records the first failing response a discovery connection
+// receives: the SDK reports only the status text, and the body may explain it.
+type responseFailure struct {
+	once   sync.Once
+	status int
+	detail string
+}
+
+type responseFailureKey struct{}
+
+type readCloser struct {
+	io.Reader
+	io.Closer
+}
+
+// record keeps resp's status and a body excerpt, leaving the body readable for the SDK.
+func (f *responseFailure) record(resp *http.Response) {
+	f.once.Do(func() {
+		f.status = resp.StatusCode
+		// A body of unknown length may stream or never end; the SDK does not wait for transient
+		// statuses, so neither should the excerpt.
+		// shortcut: a declared-length body that stalls still blocks until the discovery timeout; add a read deadline if seen.
+		if resp.ContentLength < 0 {
+			return
+		}
+		peeked, _ := io.ReadAll(io.LimitReader(resp.Body, 513))
+		resp.Body = readCloser{Reader: io.MultiReader(bytes.NewReader(peeked), resp.Body), Closer: resp.Body}
+		f.detail = component.ResponseExcerpt(peeked)
+	})
+}
+
 // NewFactory creates a Streamable HTTP component factory.
 func NewFactory(opts FactoryOptions) *Factory {
 	return &Factory{HTTPClient: opts.HTTPClient, OAuth: opts.OAuth, ClientInfo: opts.ClientInfo, WatchHeaders: opts.WatchHeaders}
@@ -82,9 +117,10 @@ func (f *Factory) Discover(ctx context.Context, server config.Server) (*componen
 	defer cancel()
 	ctx = component.WithoutValues(ctx)
 
-	session, err := f.connect(ctx, server, component.Callbacks{})
+	failure := &responseFailure{}
+	session, err := f.connect(context.WithValue(ctx, responseFailureKey{}, failure), server, component.Callbacks{})
 	if err != nil {
-		return nil, fmt.Errorf("component %q discovery: %w", server.Name, err)
+		return nil, fmt.Errorf("component %q discovery: %w", server.Name, unavailable(ctx, server, failure, err))
 	}
 
 	defer session.Close()
@@ -412,6 +448,19 @@ func withTimeout(ctx context.Context, timeout time.Duration) (context.Context, c
 	return context.WithTimeout(ctx, timeout)
 }
 
+// unavailable wraps a failed connection in component.UnavailableError when the
+// component answered with an error status or could not be reached at all.
+func unavailable(ctx context.Context, server config.Server, failure *responseFailure, err error) error {
+	if ctx.Err() != nil || len(component.AuthorizationErrors(err)) > 0 {
+		return err
+	}
+	if failure.status == 0 && !errors.As(err, new(*url.Error)) {
+		return err
+	}
+	// Joined, not wrapped, so logs keep the SDK's message alongside the client-facing one.
+	return errors.Join(&component.UnavailableError{Component: server.Name, StatusCode: failure.status, Detail: failure.detail}, err)
+}
+
 func clientWithHeaders(base *http.Client, headers map[string]string, passthroughHeaders []string) *http.Client {
 	var client http.Client
 	if base != nil {
@@ -464,7 +513,12 @@ func (t headerTransport) RoundTrip(req *http.Request) (*http.Response, error) {
 
 	attempt, _ := req.Context().Value(callAttemptKey{}).(*callAttempt)
 	if attempt == nil || req.Method != http.MethodPost {
-		return t.base.RoundTrip(clone)
+		resp, err := t.base.RoundTrip(clone)
+		if failure, ok := req.Context().Value(responseFailureKey{}).(*responseFailure); ok && err == nil &&
+			resp.StatusCode >= 400 && resp.StatusCode != http.StatusUnauthorized && resp.StatusCode != http.StatusForbidden {
+			failure.record(resp)
+		}
+		return resp, err
 	}
 	first := !attempt.sent.Swap(true)
 	resp, err := t.base.RoundTrip(clone)

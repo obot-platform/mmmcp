@@ -3,11 +3,13 @@ package http_test
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"net/http"
 	"net/http/httptest"
 	"strings"
 	"testing"
+	"time"
 
 	"github.com/modelcontextprotocol/go-sdk/auth"
 	"github.com/modelcontextprotocol/go-sdk/mcp"
@@ -172,4 +174,100 @@ func (h staticOAuthHandler) TokenSource(context.Context) (oauth2.TokenSource, er
 
 func (staticOAuthHandler) Authorize(context.Context, *http.Request, *http.Response) error {
 	return nil
+}
+
+func discover(t *testing.T, url string) error {
+	t.Helper()
+	factory := componenthttp.NewFactory(componenthttp.FactoryOptions{})
+	_, err := factory.Discover(t.Context(), config.Server{Name: "deepwiki", URL: url})
+	if err == nil {
+		t.Fatal("Discover unexpectedly succeeded")
+	}
+	return err
+}
+
+func TestDiscoverReportsUnavailableComponent(t *testing.T) {
+	tests := []struct {
+		name       string
+		status     int
+		body       string
+		wantDetail string
+	}{
+		{
+			name:       "tunnel disconnected",
+			status:     http.StatusServiceUnavailable,
+			body:       `tunnel "dev" is not connected`,
+			wantDetail: `tunnel "dev" is not connected`,
+		},
+		{
+			name:       "excerpt is one bounded line",
+			status:     http.StatusBadGateway,
+			body:       strings.Repeat("xxxxxxxxx\n", 200),
+			wantDetail: strings.Repeat("xxxxxxxxx ", 51)[:510] + "xx",
+		},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+				w.WriteHeader(tt.status)
+				_, _ = w.Write([]byte(tt.body))
+			}))
+			t.Cleanup(srv.Close)
+			err := discover(t, srv.URL)
+			var unavailable *component.UnavailableError
+			if !errors.As(err, &unavailable) {
+				t.Fatalf("error = %v, want an UnavailableError", err)
+			}
+			if unavailable.Component != "deepwiki" || unavailable.StatusCode != tt.status || unavailable.Detail != tt.wantDetail {
+				t.Fatalf("UnavailableError = %+v", unavailable)
+			}
+		})
+	}
+}
+
+func TestDiscoverDoesNotWaitForStreamingErrorBody(t *testing.T) {
+	release := make(chan struct{})
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.WriteHeader(http.StatusServiceUnavailable)
+		_, _ = w.Write([]byte("partial"))
+		w.(http.Flusher).Flush()
+		// Never finish the chunked body until the test ends.
+		select {
+		case <-release:
+		case <-r.Context().Done():
+		}
+	}))
+	t.Cleanup(srv.Close)
+	t.Cleanup(func() { close(release) })
+
+	start := time.Now()
+	err := discover(t, srv.URL)
+	if elapsed := time.Since(start); elapsed > 2*time.Second {
+		t.Fatalf("Discover took %v, want it not to wait for the body", elapsed)
+	}
+	var unavailable *component.UnavailableError
+	if !errors.As(err, &unavailable) || unavailable.StatusCode != http.StatusServiceUnavailable || unavailable.Detail != "" {
+		t.Fatalf("error = %v, want a 503 UnavailableError without detail", err)
+	}
+}
+
+func TestDiscoverKeepsJSONRPCErrorBody(t *testing.T) {
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		w.WriteHeader(http.StatusBadRequest)
+		_, _ = w.Write([]byte(`{"jsonrpc":"2.0","id":1,"error":{"code":-32600,"message":"bad init"}}`))
+	}))
+	t.Cleanup(srv.Close)
+	if err := discover(t, srv.URL); !strings.Contains(err.Error(), "bad init") {
+		t.Fatalf("error = %v, want the JSON-RPC error the SDK read", err)
+	}
+}
+
+func TestDiscoverReportsConnectionFailure(t *testing.T) {
+	srv := httptest.NewServer(http.NotFoundHandler())
+	srv.Close()
+	var unavailable *component.UnavailableError
+	if err := discover(t, srv.URL); !errors.As(err, &unavailable) || unavailable.StatusCode != 0 || unavailable.Detail != "" {
+		t.Fatalf("error = %v, want an UnavailableError with no response", err)
+	}
 }
