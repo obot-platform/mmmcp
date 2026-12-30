@@ -22,6 +22,9 @@ func Resource(prefix, original string) (string, error) {
 	if prefix == "" {
 		return original, nil
 	}
+	if namespaced, ok := namespacePreservingScheme("skill", prefix, original); ok {
+		return namespaced, nil
+	}
 	return "mmmcp+" + prefix + ":" + original, nil
 }
 
@@ -41,7 +44,18 @@ func ResourceTemplate(prefix, original string) (string, error) {
 	if prefix == "" {
 		return original, nil
 	}
+	if namespaced, ok := namespacePreservingScheme("skill", prefix, original); ok {
+		return namespaced, nil
+	}
 	return "mmmcp+" + prefix + ":" + original, nil
+}
+
+func namespacePreservingScheme(scheme, prefix, original string) (string, bool) {
+	wantPrefix := scheme + "://"
+	if len(original) < len(wantPrefix) || !strings.EqualFold(original[:len(wantPrefix)], wantPrefix) {
+		return "", false
+	}
+	return scheme + "://" + prefix + "/" + original[len(wantPrefix):], true
 }
 
 func hasTemplateScheme(value string) bool {

@@ -95,3 +95,61 @@ func textHandler(text string) mcp.ToolHandler {
 		return &mcp.CallToolResult{Content: []mcp.Content{&mcp.TextContent{Text: text}}}, nil
 	}
 }
+
+func TestRouteResourceResolvesUnambiguousOriginalURIAndFailsClosedOnOverlap(t *testing.T) {
+	compiled, err := catalog.Compile(t.Context(), &config.Config{Servers: []config.Server{
+		{Name: "resend", URL: "https://resend.invalid"},
+		{Name: "higgsfield", URL: "https://higgsfield.invalid"},
+	}}, featureDiscoverer{features: map[string]*component.Features{
+		"resend": {
+			Resources: []*mcp.Resource{
+				{URI: "skill://resend/SKILL.md", Name: "skill"},
+				{URI: "file:///shared.txt", Name: "shared"},
+			},
+			ResourceTemplates: []*mcp.ResourceTemplate{
+				{URITemplate: "skill://resend/{name}", Name: "skills"},
+			},
+		},
+		"higgsfield": {
+			Resources: []*mcp.Resource{
+				{URI: "ui://higgsfield/output-template.html", Name: "widget"},
+				{URI: "file:///shared.txt", Name: "shared"},
+			},
+		},
+	}})
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	// Unambiguous skill:// original URI and composite URI both route to resend.
+	for _, uri := range []string{"skill://resend/SKILL.md", "skill://resend/resend/SKILL.md"} {
+		route, ok := compiled.RouteResource(uri)
+		if !ok || route.Component.Name != "resend" || route.OriginalURI != "skill://resend/SKILL.md" {
+			t.Fatalf("RouteResource(%q) = %+v, %v", uri, route, ok)
+		}
+	}
+
+	// Unambiguous metadata-only UI reference resolves to higgsfield.
+	uiRoute, ok := compiled.RouteResource("ui://higgsfield/output-template.html")
+	if !ok || uiRoute.Component.Name != "higgsfield" || uiRoute.OriginalURI != "ui://higgsfield/output-template.html" {
+		t.Fatalf("RouteResource(ui) = %+v, %v", uiRoute, ok)
+	}
+
+	// Unambiguous template original URI resolves to resend.
+	tmplRoute, ok := compiled.RouteResource("skill://resend/extra.md")
+	if !ok || tmplRoute.Component.Name != "resend" || tmplRoute.OriginalURI != "skill://resend/extra.md" {
+		t.Fatalf("RouteResource(template) = %+v, %v", tmplRoute, ok)
+	}
+
+	// Overlapping resource across both components MUST fail closed on unprefixed URI.
+	if route, ok := compiled.RouteResource("file:///shared.txt"); ok {
+		t.Fatalf("RouteResource(overlapping) unexpectedly matched %+v", route)
+	}
+	// Prefixed URIs for overlapping resources still route unambiguously.
+	if route, ok := compiled.RouteResource("mmmcp+resend:file:///shared.txt"); !ok || route.Component.Name != "resend" {
+		t.Fatalf("RouteResource(prefixed resend) = %+v, %v", route, ok)
+	}
+	if route, ok := compiled.RouteResource("mmmcp+higgsfield:file:///shared.txt"); !ok || route.Component.Name != "higgsfield" {
+		t.Fatalf("RouteResource(prefixed higgsfield) = %+v, %v", route, ok)
+	}
+}

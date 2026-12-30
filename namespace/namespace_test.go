@@ -113,3 +113,26 @@ func TestResourceIdentitiesRejectMalformedValues(t *testing.T) {
 		t.Fatal("ResourceTemplate accepted malformed syntax")
 	}
 }
+
+func TestSkillResourcesKeepSkillScheme(t *testing.T) {
+	got, err := Resource("resend", "skill://resend/SKILL.md")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got != "skill://resend/resend/SKILL.md" {
+		t.Fatalf("Resource() = %q, want %q", got, "skill://resend/resend/SKILL.md")
+	}
+
+	tmpl, err := ResourceTemplate("resend", "skill://resend/{name}")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if tmpl != "skill://resend/resend/{name}" {
+		t.Fatalf("ResourceTemplate() = %q, want %q", tmpl, "skill://resend/resend/{name}")
+	}
+
+	unprefixed, err := Resource("", "skill://resend/SKILL.md")
+	if err != nil || unprefixed != "skill://resend/SKILL.md" {
+		t.Fatalf("unprefixed Resource() = %q, %v", unprefixed, err)
+	}
+}
