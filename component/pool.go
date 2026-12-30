@@ -53,8 +53,8 @@ func NewPool(factory RuntimeFactory) *Pool {
 // Acquire returns the runtime bound to frontend, fingerprint, and server.
 // Concurrent acquirers of a missing runtime wait for one open, which no
 // acquirer's cancellation ends: it keeps ctx's values, and is bounded by
-// server.Timeout, or defaultOpenTimeout without one, and by the end of the
-// frontend session or the pool. A failed open is not cached.
+// server.Timeout, if set, and by the end of the frontend session or the pool.
+// A failed open is not cached.
 // The returned release function must be called after the operation finishes.
 func (p *Pool) Acquire(ctx context.Context, frontend *mcp.ServerSession, fingerprint string, server config.Server, opts RuntimeOptions) (Runtime, func(), error) {
 	if frontend == nil {
@@ -80,11 +80,15 @@ func (p *Pool) Acquire(ctx context.Context, frontend *mcp.ServerSession, fingerp
 		p.mu.Unlock()
 		return p.wait(ctx, key, entry)
 	}
-	timeout := server.Timeout
-	if timeout <= 0 {
-		timeout = defaultOpenTimeout
+	var (
+		openCtx context.Context
+		cancel  context.CancelFunc
+	)
+	if server.Timeout > 0 {
+		openCtx, cancel = context.WithTimeout(context.WithoutCancel(ctx), server.Timeout)
+	} else {
+		openCtx, cancel = context.WithCancel(context.WithoutCancel(ctx))
 	}
-	openCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), timeout)
 	entry := &poolEntry{ready: make(chan struct{}), refs: 1, onClose: opts.OnClose, cancel: cancel}
 	p.entries[key] = entry
 	if _, ok := p.watched[frontend]; !ok {

@@ -76,6 +76,56 @@ func TestPoolCancelledOpenerDoesNotFailWaiters(t *testing.T) {
 	})
 }
 
+// The open goes on when the only call waiting for it is cancelled, however long it takes for a
+// component without a timeout. The next call uses its runtime.
+func TestPoolReusesRuntimeOpenedForCancelledCall(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		var opens, opened int
+		pool := NewPool(openFunc(func(ctx context.Context) (Runtime, error) {
+			opens++
+			select {
+			case <-ctx.Done():
+				return nil, ctx.Err()
+			case <-time.After(time.Hour):
+				return closableRuntime{}, nil
+			}
+		}))
+		frontend := &mcp.ServerSession{}
+		pool.watched[frontend] = struct{}{}
+		server := config.Server{Name: "slow"}
+		opts := RuntimeOptions{OnOpen: func() { opened++ }}
+		ctx, cancel := context.WithCancel(t.Context())
+		result := make(chan error, 1)
+		go func() {
+			_, _, err := pool.Acquire(ctx, frontend, "f", server, opts)
+			result <- err
+		}()
+		synctest.Wait()
+		cancel()
+		if err := <-result; !errors.Is(err, context.Canceled) {
+			t.Fatalf("cancelled call returned %v", err)
+		}
+		time.Sleep(time.Hour)
+		synctest.Wait()
+
+		started := time.Now()
+		runtime, release, err := pool.Acquire(t.Context(), frontend, "f", server, opts)
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer release()
+		if runtime == nil {
+			t.Fatal("Acquire returned no runtime")
+		}
+		if waited := time.Since(started); waited != 0 {
+			t.Fatalf("the next call waited %s for a runtime already open", waited)
+		}
+		if opens != 1 || opened != 1 {
+			t.Fatalf("opens = %d, OnOpen calls = %d, want 1 and 1", opens, opened)
+		}
+	})
+}
+
 // Ending the frontend session ends an open in progress instead of waiting for it.
 func TestPoolSessionEndCancelsOpen(t *testing.T) {
 	synctest.Test(t, func(t *testing.T) {
