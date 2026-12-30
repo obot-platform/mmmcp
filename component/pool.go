@@ -35,6 +35,10 @@ type poolEntry struct {
 	err     error
 	refs    int
 	onClose func()
+	// cancel ends an open in progress. It is nil once ready is closed, so that
+	// the entry does not retain the opening request's context, and is guarded
+	// by Pool.mu.
+	cancel context.CancelFunc
 }
 
 // NewPool creates a stateful component runtime pool.
@@ -47,6 +51,10 @@ func NewPool(factory RuntimeFactory) *Pool {
 }
 
 // Acquire returns the runtime bound to frontend, fingerprint, and server.
+// Concurrent acquirers of a missing runtime wait for one open, which no
+// acquirer's cancellation ends: it keeps ctx's values, and is bounded by
+// server.Timeout, if set, and by the end of the frontend session or the pool.
+// A failed open is not cached.
 // The returned release function must be called after the operation finishes.
 func (p *Pool) Acquire(ctx context.Context, frontend *mcp.ServerSession, fingerprint string, server config.Server, opts RuntimeOptions) (Runtime, func(), error) {
 	if frontend == nil {
@@ -70,19 +78,18 @@ func (p *Pool) Acquire(ctx context.Context, frontend *mcp.ServerSession, fingerp
 	} else if entry != nil {
 		entry.refs++
 		p.mu.Unlock()
-		select {
-		case <-entry.ready:
-			if entry.err != nil {
-				p.releaseEntry(key, entry)
-				return nil, nil, entry.err
-			}
-			return entry.runtime, p.releaseFunc(key, entry), nil
-		case <-ctx.Done():
-			p.releaseEntry(key, entry)
-			return nil, nil, ctx.Err()
-		}
+		return p.wait(ctx, key, entry)
 	}
-	entry := &poolEntry{ready: make(chan struct{}), refs: 1, onClose: opts.OnClose}
+	var (
+		openCtx context.Context
+		cancel  context.CancelFunc
+	)
+	if server.Timeout > 0 {
+		openCtx, cancel = context.WithTimeout(context.WithoutCancel(ctx), server.Timeout)
+	} else {
+		openCtx, cancel = context.WithCancel(context.WithoutCancel(ctx))
+	}
+	entry := &poolEntry{ready: make(chan struct{}), refs: 1, onClose: opts.OnClose, cancel: cancel}
 	p.entries[key] = entry
 	if _, ok := p.watched[frontend]; !ok {
 		p.watched[frontend] = struct{}{}
@@ -105,21 +112,39 @@ func (p *Pool) Acquire(ctx context.Context, frontend *mcp.ServerSession, fingerp
 		}()
 	}
 
-	entry.runtime, entry.err = p.factory.OpenRuntime(ctx, server, opts)
-	p.mu.Lock()
-	close(entry.ready)
-	if entry.err != nil {
-		delete(p.entries, key)
-	}
-	p.mu.Unlock()
-	if entry.err != nil {
+	go func() {
+		defer cancel()
+		runtime, err := p.factory.OpenRuntime(openCtx, server, opts)
+		if err == nil && opts.OnOpen != nil {
+			opts.OnOpen()
+		}
+		p.mu.Lock()
+		entry.runtime, entry.err = runtime, err
+		close(entry.ready)
+		entry.cancel = nil
+		if err != nil && p.entries[key] == entry {
+			delete(p.entries, key)
+		}
+		p.mu.Unlock()
+	}()
+	return p.wait(ctx, key, entry)
+}
+
+// wait returns entry's runtime once its open finishes, holding the reference
+// the caller took, or gives that reference back if the open fails or ctx ends
+// first.
+func (p *Pool) wait(ctx context.Context, key poolKey, entry *poolEntry) (Runtime, func(), error) {
+	select {
+	case <-entry.ready:
+		if entry.err != nil {
+			p.releaseEntry(key, entry)
+			return nil, nil, entry.err
+		}
+		return entry.runtime, p.releaseFunc(key, entry), nil
+	case <-ctx.Done():
 		p.releaseEntry(key, entry)
-		return nil, nil, entry.err
+		return nil, nil, ctx.Err()
 	}
-	if opts.OnOpen != nil {
-		opts.OnOpen()
-	}
-	return entry.runtime, p.releaseFunc(key, entry), nil
 }
 
 func (p *Pool) releaseFunc(key poolKey, entry *poolEntry) func() {
@@ -181,6 +206,7 @@ func (p *Pool) closeSession(frontend *mcp.ServerSession) {
 		entries = append(entries, entry)
 		delete(p.entries, key)
 	}
+	cancelOpens(entries)
 	p.mu.Unlock()
 
 	for _, entry := range entries {
@@ -199,7 +225,19 @@ func (e *poolEntry) ended() bool {
 	}
 }
 
-// closeEntry closes an entry already removed from p.entries.
+// cancelOpens ends every open still in progress, so that closing the entries
+// one by one does not leave the later opens running meanwhile. The caller holds
+// Pool.mu.
+func cancelOpens(entries []*poolEntry) {
+	for _, entry := range entries {
+		if entry.cancel != nil {
+			entry.cancel()
+		}
+	}
+}
+
+// closeEntry closes an entry already removed from p.entries, whose open has
+// finished or been cancelled.
 func (p *Pool) closeEntry(entry *poolEntry) error {
 	<-entry.ready
 	var err error
@@ -240,6 +278,7 @@ func (p *Pool) Close() error {
 		entries = append(entries, entry)
 		delete(p.entries, key)
 	}
+	cancelOpens(entries)
 	p.mu.Unlock()
 	var result error
 	for _, entry := range entries {
